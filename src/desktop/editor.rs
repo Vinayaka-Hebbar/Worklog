@@ -442,6 +442,8 @@ impl Desktop {
                         .border_l_1().border_color(cx.theme().table_row_border)
                         .vertical_scrollbar(&self.grid_scroll))))
             .child(h_flex().gap_2().px_2().h_9().flex_shrink_0().border_t_1().border_color(cx.theme().border)
+                .child(command_button("month-fill").ghost().icon(IconName::Sparkles).label("Fill month with AI…")
+                    .on_click(cx.listener(|view, _, window, cx| view.open_month_fill(window, cx))))
                 .child(command_button("import-swipes").ghost().label("Import swipes…")
                     .on_click(cx.listener(|view, _, window, cx| view.open_swipes(window, cx))))
                 .child(command_button("detail-columns").ghost().selected(self.detail_columns).label("Columns")

@@ -1,6 +1,7 @@
 mod appearance;
 mod editor;
 mod export_dialog;
+mod month_fill;
 mod modules;
 mod settings;
 

@@ -1,3 +1,4 @@
+mod ai;
 mod desktop;
 mod evidence;
 mod export;

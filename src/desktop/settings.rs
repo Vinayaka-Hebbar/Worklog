@@ -314,10 +314,15 @@ impl Render for SettingsWindow {
             SettingsTab::General => self.general(cx),
             SettingsTab::Calendar => self.calendar(cx),
             SettingsTab::Projects => self.projects(cx),
-            SettingsTab::Integrations => settings_panel(cx)
-                .child(settings_row("AI drafts", status_badge("Local Git evidence", cx)))
-                .child(settings_row("Cloud sync", status_badge("Local only", cx))
-                    .border_t_1().border_color(cx.theme().border)),
+            SettingsTab::Integrations => {
+                let desktop = self.desktop.clone();
+                settings_panel(cx)
+                    .child(settings_row("AI month-fill provider",
+                        command_button("configure-ai-month").label("Configure…")
+                            .on_click(move |_, window, cx| super::month_fill::configure_provider(desktop.clone(), window, cx))))
+                    .child(settings_row("Cloud sync", status_badge("Local only", cx))
+                        .border_t_1().border_color(cx.theme().border))
+            }
         };
         let tabs = TabBar::new("settings-tabs").underline().small()
             .children(SettingsTab::ALL.map(|tab| Tab::new().label(tab.label())))

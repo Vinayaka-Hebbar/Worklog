@@ -39,6 +39,12 @@ Use **Punch clock → Edit session…** to correct a completed session. Its corr
 
 Use **Settings → Calendar** to set workdays, office days, public holidays, the daily target, and swipe-import defaults. The current calendar is used when viewing and exporting dates. Use **Record leave…** with a duration in minutes for partial-day leave.
 
+## Fill a month with AI
+
+1. In **Settings → Integrations → Configure…**, enter an OpenAI-compatible base URL and a model with function-call support. Worklog stores the API key in the operating system credential store. Use **Turn off AI** to disable the provider.
+2. In **Timesheet**, open the month and optionally choose a project filter. Click **Fill month with AI…** and review the exact JSON request before choosing **Send request**. The request includes Git-derived dates, change categories, file counts, and temporary IDs. Source files, patches, paths, raw commit messages, and time records stay on the device.
+3. Review and edit the proposed activity descriptions. Worklog uses completed punches locally to propose eligible project minutes. When a day has no timing yet, approving its minutes can also fill the day’s timing from those punches. Check the proposed fields and click **Apply selected changes**. Existing project minutes and descriptions are preserved.
+
 ## Checks and current status
 
 ```powershell
@@ -46,6 +52,6 @@ cargo check --locked
 cargo test --locked
 ```
 
-The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and full-day leave recording. Remote AI providers, cloud sync, and the rest of the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. The Windows type check has passed. Native UI verification and macOS and Linux validation are pending.
+The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Month fill supports one configured OpenAI-compatible provider. Multiple provider profiles, cloud sync, and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native UI verification and macOS and Linux validation are pending.
 
 The [HTML design reference](design/timesheet-design.html) shows the intended desktop layout and interactions.

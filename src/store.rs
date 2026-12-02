@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+use std::{collections::{BTreeMap, BTreeSet}, fs, path::Path, time::Duration};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{Datelike, DateTime, NaiveDate, Utc};
@@ -6,7 +6,7 @@ use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{evidence::{Draft, Repository}, swipes::SwipeDay, timesheet::{Entry, Project, WorkCalendar}};
+use crate::{ai::Provider, evidence::{Draft, Repository}, swipes::SwipeDay, timesheet::{Entry, Project, WorkCalendar, reporting_day_bounds}};
 
 pub struct Store(Connection);
 
@@ -69,7 +69,7 @@ pub struct Todo {
     pub status: TaskStatus,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Punch {
     pub id: i64,
     pub project: usize,
@@ -355,6 +355,54 @@ impl Store {
         write_profile(&self.0, profile)
     }
 
+    pub fn ai_provider(&self) -> Result<Option<Provider>> {
+        let saved: Option<String> = self.0.query_row(
+            "SELECT data FROM settings WHERE key='ai_month_provider'", [], |row| row.get(0),
+        ).optional()?;
+        Ok(saved.map(|data| serde_json::from_str(&data)).transpose()?)
+    }
+
+    pub fn save_ai_provider(&self, provider: Option<&Provider>) -> Result<()> {
+        if let Some(provider) = provider {
+            self.0.execute(
+                "INSERT INTO settings(key,data) VALUES ('ai_month_provider',?)
+                 ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+                [serde_json::to_string(provider)?],
+            )?;
+        } else {
+            self.0.execute("DELETE FROM settings WHERE key='ai_month_provider'", [])?;
+        }
+        Ok(())
+    }
+
+    pub fn apply_month_fill(
+        &mut self,
+        changes: &[(NaiveDate, Entry, Entry)],
+        reviewed_punches: &BTreeMap<NaiveDate, &[Punch]>,
+        profile: &Profile,
+    ) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current_profile = read_profile(&tx)?;
+        ensure!(current_profile.timezone == profile.timezone && current_profile.calendar == profile.calendar,
+            "The reporting calendar changed. Generate a fresh month draft.");
+        for (date, before, after) in changes {
+            if let Some(punches) = reviewed_punches.get(date) {
+                let (start, end) = reporting_day_bounds(*date, profile.timezone)?;
+                ensure!(read_closed_punches(&tx, start, end)? == *punches,
+                    "Recorded punch sessions for {date} changed. Generate a fresh month draft.");
+            }
+            let saved: Option<String> = tx.query_row(
+                "SELECT data FROM entries WHERE date=?", [date.to_string()], |row| row.get(0),
+            ).optional()?;
+            let saved: Entry = saved.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default();
+            ensure!(&saved == before, "The entry for {date} changed. Generate a fresh month draft.");
+            ensure!(!current_profile.calendar.is_full_day_leave(*date, &saved), "{date} is a full day of leave.");
+            write_entry(&tx, *date, after)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
     pub fn todos(&self) -> Result<Vec<Todo>> {
         self.objects("SELECT data FROM todos ORDER BY id DESC")
     }
@@ -402,11 +450,7 @@ impl Store {
         start: DateTime<Utc>,
         end: DateTime<Utc>,
     ) -> Result<Vec<Punch>> {
-        let mut query = self.0.prepare(
-            "SELECT id, project, task_title, start, end FROM punches
-             WHERE julianday(start) <= julianday(?2) AND julianday(end) >= julianday(?1)",
-        )?;
-        read_punches(&mut query, [start.to_rfc3339(), end.to_rfc3339()])
+        read_closed_punches(&self.0, start, end)
     }
 
     pub fn punches(&self) -> Result<Vec<Punch>> {
@@ -470,6 +514,15 @@ impl Store {
     }
 }
 
+fn read_closed_punches(db: &Connection, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<Vec<Punch>> {
+    let mut query = db.prepare(
+        "SELECT id, project, task_title, start, end FROM punches
+         WHERE julianday(start) <= julianday(?2) AND julianday(end) >= julianday(?1)
+         ORDER BY id",
+    )?;
+    read_punches(&mut query, [start.to_rfc3339(), end.to_rfc3339()])
+}
+
 fn read_punches(query: &mut rusqlite::Statement<'_>, parameters: impl rusqlite::Params) -> Result<Vec<Punch>> {
     let rows = query.query_map(parameters, |row| {
         Ok((row.get(0)?, row.get::<_, u16>(1)?, row.get(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?))
@@ -520,6 +573,24 @@ fn add_draft(db: &Connection, draft: &Draft) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn month_fill_rolls_back_when_a_reviewed_day_has_changed() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let first = NaiveDate::from_ymd_opt(2026, 12, 2).context("Test date")?;
+        let second = first.succ_opt().context("Test date")?;
+        let blank = Entry::default();
+        let mut proposed = blank.clone();
+        proposed.allocation_mut(2).activity = "Updated tests.".into();
+        let mut manual = blank.clone();
+        manual.allocation_mut(2).activity = "Existing activity.".into();
+        store.save_entry(second, &manual)?;
+        let changes = [(first, blank.clone(), proposed.clone()), (second, blank.clone(), proposed)];
+        assert!(store.apply_month_fill(&changes, &BTreeMap::new(), &Profile::default()).is_err());
+        assert_eq!(store.entry(first)?, blank);
+        assert_eq!(store.entry(second)?, manual);
+        Ok(())
+    }
 
     #[test]
     fn repository_stays_on_its_project_until_explicitly_moved() -> Result<()> {

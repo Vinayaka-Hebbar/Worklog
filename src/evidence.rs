@@ -27,7 +27,7 @@ pub struct Draft {
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Output> {
-    let output = Command::new("git").arg("-C").arg(path).args(args).output()
+    let output = Command::new("git").env("GIT_NO_LAZY_FETCH", "1").arg("-C").arg(path).args(args).output()
         .context("Could not start Git. Install Git and make it available on PATH.")?;
     ensure!(output.status.success(), "Git could not read {}. {}", path.display(), String::from_utf8_lossy(&output.stderr).trim());
     Ok(output)
@@ -45,6 +45,91 @@ fn check_repository(path: &Path) -> Result<()> {
     let output = git(path, &["rev-parse", "--is-inside-work-tree"])?;
     ensure!(output.stdout.trim_ascii() == b"true", "Choose a repository working tree.");
     Ok(())
+}
+
+#[derive(Clone, Copy, Debug, Ord, PartialOrd, Eq, PartialEq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ChangeCategory {
+    Feature,
+    Fix,
+    Refactor,
+    Tests,
+    Documentation,
+    Build,
+    Maintenance,
+    Other,
+}
+
+pub struct HistoryCommit {
+    pub project: usize,
+    pub date: NaiveDate,
+    pub commit: String,
+    pub files_changed: usize,
+    pub category: ChangeCategory,
+}
+
+pub fn month_history(repositories: &[Repository], month: NaiveDate, timezone: Tz) -> Result<Vec<HistoryCommit>> {
+    month_history_with(repositories, month, timezone, git)
+}
+
+pub(crate) fn month_history_with(
+    repositories: &[Repository],
+    month: NaiveDate,
+    timezone: Tz,
+    run_git: impl Fn(&Path, &[&str]) -> Result<Output>,
+) -> Result<Vec<HistoryCommit>> {
+    let next_month = month.checked_add_months(chrono::Months::new(1)).context("Invalid month.")?;
+    let mut commits = Vec::new();
+    let mut seen = BTreeSet::new();
+    for repository in repositories {
+        let path = Path::new(&repository.path);
+        let working_tree = run_git(path, &["rev-parse", "--is-inside-work-tree"])?;
+        ensure!(working_tree.stdout.trim_ascii() == b"true", "Choose a repository working tree.");
+        let authors: Vec<_> = repository.authors.split(',').map(str::trim).filter(|author| !author.is_empty()).collect();
+        let log = run_git(path, &[
+            "log", "--all", "--no-merges", "--use-mailmap", "--no-notes", "--no-show-signature",
+            "--no-decorate", "-z", "--format=%H%x00%aI%x00%aN%x00%aE%x00%s",
+        ])?;
+        for fields in log.stdout.split(|byte| *byte == 0).collect::<Vec<_>>().chunks_exact(5) {
+            let [commit, date, author, email, subject] = fields else { continue; };
+            let [commit, date, author, email, subject] =
+                [commit, date, author, email, subject].map(|field| String::from_utf8_lossy(field));
+            let date = DateTime::parse_from_rfc3339(&date)?.with_timezone(&timezone).date_naive();
+            if date < month || date >= next_month
+                || !authors.iter().any(|name| author.eq_ignore_ascii_case(name) || email.eq_ignore_ascii_case(name))
+                || !seen.insert((repository.project, commit.to_string())) {
+                continue;
+            }
+            // Name-only Git metadata stays local. This scan never requests a patch or a blob.
+            let files = run_git(path, &[
+                "diff-tree", "--root", "--no-commit-id", "--no-ext-diff", "--no-textconv",
+                "--no-renames", "-r", "--name-only", "-z", &commit, "--",
+            ])?;
+            commits.push(HistoryCommit {
+                project: repository.project,
+                date,
+                commit: commit.into_owned(),
+                files_changed: files.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty()).count(),
+                category: subject_category(&subject),
+            });
+        }
+    }
+    commits.sort_by(|left, right| (left.date, left.project, &left.commit).cmp(&(right.date, right.project, &right.commit)));
+    Ok(commits)
+}
+
+fn subject_category(subject: &str) -> ChangeCategory {
+    let prefix = subject.split([':', '(', '!', ' ']).next().unwrap_or_default();
+    match prefix.to_ascii_lowercase().as_str() {
+        "feat" | "feature" | "add" => ChangeCategory::Feature,
+        "fix" | "repair" => ChangeCategory::Fix,
+        "refactor" | "perf" => ChangeCategory::Refactor,
+        "test" | "tests" => ChangeCategory::Tests,
+        "docs" | "document" => ChangeCategory::Documentation,
+        "build" | "ci" => ChangeCategory::Build,
+        "chore" | "style" => ChangeCategory::Maintenance,
+        _ => ChangeCategory::Other,
+    }
 }
 
 pub fn scan(repositories: &[Repository], day: NaiveDate, timezone: Tz) -> Result<Vec<Draft>> {

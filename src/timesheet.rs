@@ -73,7 +73,7 @@ impl Leave {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Allocation {
     pub minutes: i32,
     pub activity: String,
@@ -86,7 +86,7 @@ impl Allocation {
     }
 }
 
-#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Entry {
     pub login: Option<NaiveTime>,
     pub logout: Option<NaiveTime>,
