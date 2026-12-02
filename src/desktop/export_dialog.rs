@@ -19,7 +19,8 @@ struct ExportDialog {
     format: Choice,
     folder: Entity<InputState>,
     busy: bool,
-    feedback: Option<(bool, String)>,
+    dismissed: bool,
+    error: Option<String>,
     _format_subscription: Subscription,
 }
 
@@ -37,10 +38,16 @@ impl Desktop {
             ExportDialog {
                 month, entries, projects, format, calendar: self.profile.calendar.clone(),
                 folder: input(&directory.to_string_lossy(), window, cx),
-                busy: false, feedback: None, _format_subscription: subscription,
+                busy: false, dismissed: false, error: None, _format_subscription: subscription,
             }
         });
-        window.open_dialog(cx, move |dialog, _, _| dialog.title("Export timesheet").width(px(480.)).child(content.clone()));
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = content.downgrade();
+            dialog.title("Export timesheet").width(px(480.)).child(content.clone())
+                .on_close(move |_, _, cx| {
+                    let _ = view.update(cx, |view, _| view.dismissed = true);
+                })
+        });
     }
 }
 
@@ -62,21 +69,21 @@ impl ExportDialog {
                 match result {
                     Ok(Some(paths)) => if let Some(path) = paths.first() {
                         view.folder.update(cx, |field, cx| field.set_value(path.to_string_lossy().into_owned(), window, cx));
-                        view.feedback = None;
+                        view.error = None;
                     },
                     Ok(None) => {}
-                    Err(error) => view.feedback = Some((true, format!("{error:#}"))),
+                    Err(error) => view.error = Some(format!("{error:#}")),
                 }
                 cx.notify();
             });
         }).detach();
     }
 
-    fn export(&mut self, cx: &mut Context<Self>) {
+    fn export(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy { return; }
         let folder = self.folder.read(cx).value();
         if folder.trim().is_empty() {
-            self.feedback = Some((true, "Choose a destination folder.".into()));
+            self.error = Some("Choose a destination folder.".into());
             cx.notify();
             return;
         }
@@ -85,18 +92,27 @@ impl ExportDialog {
         let (entries, projects) = (self.entries.clone(), self.projects.clone());
         let calendar = self.calendar.clone();
         self.busy = true;
-        self.feedback = None;
+        self.error = None;
         cx.notify();
         let export = cx.background_spawn(async move { export_month(&folder, month, &entries, &projects, &calendar, format) });
-        cx.spawn(async move |view, cx| {
+        cx.spawn_in(window, async move |view, cx| {
             let result = export.await;
-            let _ = view.update(cx, |view, cx| {
+            let _ = view.update_in(cx, |view, window, cx| {
+                if view.dismissed {
+                    return;
+                }
                 view.busy = false;
-                view.feedback = Some(match result {
-                    Ok(path) => (false, format!("Saved {}", path.display())),
-                    Err(error) => (true, format!("{error:#}")),
-                });
-                cx.notify();
+                match result {
+                    Ok(path) => {
+                        let path = std::path::absolute(&path).unwrap_or(path);
+                        window.close_dialog(cx);
+                        cx.reveal_path(&path);
+                    }
+                    Err(error) => {
+                        view.error = Some(format!("{error:#}"));
+                        cx.notify();
+                    }
+                }
             });
         }).detach();
     }
@@ -130,15 +146,17 @@ impl Render for ExportDialog {
                         .label("Browse…").disabled(self.busy)
                         .on_click(cx.listener(|view, _, window, cx| view.browse(window, cx)))))
                 .child(div().text_size(px(12.)).text_color(theme.muted_foreground).child(file)))
-            .when_some(self.feedback.as_ref(), |body, (failed, text)| body.child(
-                div().text_size(px(12.)).text_color(if *failed { theme.danger } else { theme.foreground }).child(text.clone())
+            .when_some(self.error.as_ref(), |body, error| body.child(
+                div().text_size(px(12.)).text_color(theme.danger).child(error.clone())
             ))
             .child(h_flex().justify_end().gap_2().pt_3().border_t_1().border_color(theme.border)
-                .child(command_button("cancel-export")
-                    .label(if self.feedback.as_ref().is_some_and(|(failed, _)| !failed) { "Close" } else { "Cancel" })
-                    .on_click(|_, window, cx| window.close_dialog(cx)))
+                .child(command_button("cancel-export").label(if self.busy { "Close" } else { "Cancel" })
+                    .on_click(cx.listener(|view, _, window, cx| {
+                        view.dismissed = true;
+                        window.close_dialog(cx);
+                    })))
                 .child(command_button("start-export").primary().icon(IconName::Download)
                     .label(if self.busy { "Exporting" } else { "Export" }).loading(self.busy).disabled(self.busy)
-                    .on_click(cx.listener(|view, _, _, cx| view.export(cx)))))
+                    .on_click(cx.listener(|view, _, window, cx| view.export(window, cx)))))
     }
 }

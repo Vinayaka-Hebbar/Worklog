@@ -27,7 +27,7 @@ Use the sidebar button in the upper-left toolbar to switch between labeled navig
 2. In **Timesheet**, select a date. Enter login and logout in 24-hour `HH:MM` format and enter breaks and allocations in whole minutes. Click **Save entry** or press **Ctrl+S** on Windows and Linux or **Cmd+S** on macOS.
 3. In **Projects**, choose **Connect repository…** on the intended project. Browse to a local Git working tree and enter comma-separated author names or emails. Use **Change project…** to reassign a connection or **Disconnect…** to remove it from Worklog. Choose **Scan selected day** to scan the date selected in Timesheet. Worklog converts Git author timestamps to the reporting timezone configured in **Settings**.
 4. In **AI drafts**, review the commit and changed files, edit the proposed activity description, and apply or dismiss it. Applying a draft adds only the project activity description. Existing manual text is preserved.
-5. Choose **Export…** and select an existing destination folder. Worklog exports the open month as CSV, XLSX, or printable HTML. If a file with the same name already exists, choose another folder or move the earlier export.
+5. Choose **Export…** and select an existing destination folder. Worklog exports the open month as CSV, XLSX, or printable HTML, then closes the dialog and reveals the saved file in your file manager. If a file with the same name already exists, choose another folder or move the earlier export.
 
 For swipe imports, open **Import swipes…** in Timesheet and map the date and time columns. The preview shows the original swipes, estimates, duplicate warnings, and dates skipped because they contain existing times or leave. Eligible rows import only after confirmation.
 
