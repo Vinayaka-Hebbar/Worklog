@@ -1,0 +1,96 @@
+use std::{collections::BTreeSet, io::Write, path::Path, process::{Command, Output, Stdio}};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{DateTime, FixedOffset, NaiveDate};
+use chrono_tz::Tz;
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Repository {
+    pub name: String,
+    pub path: String,
+    pub project: usize,
+    pub authors: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Draft {
+    pub project: usize,
+    pub work_date: NaiveDate,
+    pub commit_date: DateTime<FixedOffset>,
+    pub repository: String,
+    pub author: String,
+    pub commit: String,
+    pub identity: String,
+    pub files: Vec<String>,
+    pub activity: String,
+}
+
+fn git(path: &Path, args: &[&str]) -> Result<Output> {
+    let output = Command::new("git").arg("-C").arg(path).args(args).output()
+        .context("Could not start Git. Install Git and make it available on PATH.")?;
+    ensure!(output.status.success(), "Git could not read {}. {}", path.display(), String::from_utf8_lossy(&output.stderr).trim());
+    Ok(output)
+}
+
+pub fn check_repository(path: &Path) -> Result<()> {
+    let output = git(path, &["rev-parse", "--is-inside-work-tree"])?;
+    ensure!(output.stdout.trim_ascii() == b"true", "Choose a repository working tree.");
+    Ok(())
+}
+
+pub fn scan(repositories: &[Repository], day: NaiveDate, timezone: Tz) -> Result<Vec<Draft>> {
+    let mut drafts = Vec::new();
+    let mut seen = BTreeSet::new();
+    for repository in repositories {
+        let path = Path::new(&repository.path);
+        check_repository(path)?;
+        let log = git(path, &["log", "--all", "--no-merges", "--use-mailmap", "-z",
+            "--format=%H%x00%aI%x00%cI%x00%aN%x00%aE%x00%s%x00%B"])?;
+        let authors: Vec<_> = repository.authors.split(',').map(str::trim).filter(|author| !author.is_empty()).collect();
+        for fields in log.stdout.strip_suffix(b"\0").unwrap_or(&log.stdout).split(|byte| *byte == 0).collect::<Vec<_>>().chunks_exact(7) {
+            let [commit, author_date, commit_date, author, email, subject, body] = fields else { continue };
+            let [commit, author_date, commit_date, author, email, subject, body] =
+                [commit, author_date, commit_date, author, email, subject, body].map(|field| String::from_utf8_lossy(field));
+            let author_date = DateTime::parse_from_rfc3339(&author_date)?;
+            if author_date.with_timezone(&timezone).date_naive() != day
+                || !authors.iter().any(|name| author.eq_ignore_ascii_case(name) || email.eq_ignore_ascii_case(name)) {
+                continue;
+            }
+            let identity = match body.lines().rev().find_map(|line| line.strip_prefix("Change-Id:").map(str::trim).filter(|value| !value.is_empty())) {
+                Some(change_id) => change_id.to_owned(),
+                None => patch_id(path, &commit)?,
+            };
+            if !seen.insert((repository.project, identity.clone())) {
+                continue;
+            }
+            let files = git(path, &["diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z", &commit])?;
+            drafts.push(Draft {
+                project: repository.project,
+                work_date: day,
+                commit_date: DateTime::parse_from_rfc3339(&commit_date)?,
+                repository: repository.name.clone(),
+                author: format!("{author} <{email}>"),
+                commit: commit.into_owned(),
+                identity,
+                files: files.stdout.split(|byte| *byte == 0).filter(|file| !file.is_empty())
+                    .map(|file| String::from_utf8_lossy(file).into_owned()).collect(),
+                activity: subject.trim().to_owned(),
+            });
+        }
+    }
+    Ok(drafts)
+}
+
+fn patch_id(path: &Path, commit: &str) -> Result<String> {
+    let patch = git(path, &["show", "--format=", "--patch", "--no-ext-diff", "--no-textconv", commit, "--"])?;
+    let mut process = Command::new("git").arg("patch-id").arg("--stable")
+        .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
+    let mut input = process.stdin.take().context("Could not open Git patch input.")?;
+    let written = input.write_all(&patch.stdout);
+    drop(input);
+    let output = process.wait_with_output()?;
+    ensure!(output.status.success(), "Git patch ID failed. {}", String::from_utf8_lossy(&output.stderr).trim());
+    written?;
+    Ok(String::from_utf8_lossy(&output.stdout).split_whitespace().next().unwrap_or(commit).to_owned())
+}

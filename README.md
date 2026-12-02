@@ -1,0 +1,43 @@
+# Worklog
+
+Worklog is a native Rust desktop app for recording work sessions, filling in timesheets, and reviewing activity drafts from local Git history. It uses GPUI Kit for the interface and SQLite for local storage.
+
+## Run on Windows
+
+Use a current stable Rust toolchain with the Windows MSVC target and Visual Studio Build Tools with the **Desktop development with C++** workload and a Windows SDK. Git must be on `PATH` to scan repositories.
+
+From PowerShell, in the Worklog repository:
+
+```powershell
+cargo fetch
+cargo run
+```
+
+`cargo fetch` downloads the dependencies listed in `Cargo.toml` and updates `Cargo.lock` if needed. Once the dependencies are cached and the lockfile is current, use `cargo run --locked --offline` to run offline.
+
+The app opens on **Today**. Choose **Timesheet** to open the current month in your reporting timezone. Worklog stores your records in `worklog.sqlite3` in your per-user application data directory. On first launch, the workspace starts empty.
+
+Open **Settings** at the bottom of the sidebar to open a separate window. In **General**, choose **System**, **Light**, or **Dark**. **System** follows your operating system's appearance. Use **Apply** to save and keep Settings open, **OK** to save and close, or **Cancel** to discard edits since the last Apply.
+
+Use the sidebar button in the upper-left toolbar to switch between labeled navigation and a compact icon rail. The shortcut is **Ctrl+B** on Windows and Linux or **Cmd+B** on macOS. Worklog remembers your selection.
+
+## Edit, review, and export
+
+1. Open **Settings → Projects** to add the projects you work on. Project names appear in the timesheet, punches, todos, repository mappings, and export columns.
+2. In **Timesheet**, select a date. Enter login and logout in 24-hour `HH:MM` format and enter breaks and allocations in whole minutes. Click **Save entry** or press **Ctrl+S** on Windows and Linux or **Cmd+S** on macOS.
+3. In **Repositories**, choose **Connect repository…** and enter a local Git working-tree path, project, and comma-separated author names or emails. Choose **Scan selected day** to scan the date selected in Timesheet. Worklog converts Git author timestamps to the reporting timezone configured in **Settings**.
+4. In **AI drafts**, review the commit and changed files, edit the proposed activity description, and apply or dismiss it. Applying a draft adds only the project activity description. Existing manual text is preserved.
+5. Choose **Export…** and select an existing destination folder. Worklog exports the open month as CSV, XLSX, or printable HTML. If a file with the same name already exists, choose another folder or move the earlier export.
+
+For swipe imports, open **Import swipes…** in Timesheet and map the date and time columns. The preview shows the original swipes, estimates, duplicate warnings, and dates skipped because they contain existing times or leave. Eligible rows import only after confirmation.
+
+## Checks and current status
+
+```powershell
+cargo check --locked
+cargo test --locked
+```
+
+The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and full-day leave recording. Remote AI providers, cloud sync, and the rest of the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. The Windows type check has passed. Native UI verification and macOS and Linux validation are pending.
+
+The [HTML design reference](design/timesheet-design.html) shows the intended desktop layout and interactions.

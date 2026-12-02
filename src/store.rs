@@ -1,0 +1,441 @@
+use std::{collections::BTreeSet, fs, path::Path, time::Duration};
+
+use anyhow::{Context, Result, ensure};
+use chrono::{Datelike, DateTime, NaiveDate, Utc};
+use chrono_tz::Tz;
+use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+
+use crate::{evidence::{Draft, Repository}, swipes::SwipeDay, timesheet::{Entry, Project}};
+
+pub struct Store(Connection);
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Profile {
+    pub timezone: Tz,
+    #[serde(default)]
+    pub theme: ThemePreference,
+    #[serde(default)]
+    pub sidebar_collapsed: bool,
+}
+
+impl Default for Profile {
+    fn default() -> Self {
+        Self {
+            timezone: chrono_tz::Asia::Kolkata,
+            theme: ThemePreference::System,
+            sidebar_collapsed: false,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ThemePreference {
+    #[default]
+    System,
+    Light,
+    Dark,
+}
+
+impl ThemePreference {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::System => "System",
+            Self::Light => "Light",
+            Self::Dark => "Dark",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TaskStatus {
+    #[default]
+    Todo,
+    InProgress,
+    Done,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct Todo {
+    pub id: i64,
+    pub title: String,
+    pub project: usize,
+    pub due: Option<NaiveDate>,
+    pub notes: String,
+    pub status: TaskStatus,
+}
+
+#[derive(Clone, Debug)]
+pub struct Punch {
+    pub project: usize,
+    pub task_title: Option<String>,
+    pub start: DateTime<Utc>,
+    pub end: Option<DateTime<Utc>>,
+}
+
+#[derive(Clone, Debug)]
+pub struct SavedDraft {
+    pub id: i64,
+    pub draft: Draft,
+}
+
+impl Store {
+    pub fn open(path: &Path) -> Result<Self> {
+        if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
+            fs::create_dir_all(parent)?;
+        }
+        let db = Self(Connection::open(path)?);
+        db.0.busy_timeout(Duration::from_secs(2))?;
+        db.0.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
+        let version: i32 = db.0.pragma_query_value(None, "user_version", |row| row.get(0))?;
+        ensure!(version <= 3, "This database requires a newer release of Worklog.");
+        if version == 0 {
+            let tx = db.0.unchecked_transaction()?;
+            tx.execute_batch("
+                CREATE TABLE IF NOT EXISTS entries (date TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS repositories (path TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS drafts (
+                    id INTEGER PRIMARY KEY, date TEXT NOT NULL, project INTEGER NOT NULL,
+                    identity TEXT NOT NULL, data TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'pending',
+                    UNIQUE(date, project, identity)
+                );
+                CREATE TABLE IF NOT EXISTS settings (key TEXT PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS todos (id INTEGER PRIMARY KEY, data TEXT NOT NULL);
+                CREATE TABLE IF NOT EXISTS punches (
+                    id INTEGER PRIMARY KEY, project INTEGER NOT NULL, task_id INTEGER REFERENCES todos(id),
+                    task_title TEXT, start TEXT NOT NULL, end TEXT
+                );
+                CREATE UNIQUE INDEX IF NOT EXISTS one_open_punch ON punches ((1)) WHERE end IS NULL;
+                PRAGMA user_version = 1;
+            ")?;
+            tx.commit()?;
+        }
+        if version < 2 {
+            db.0.execute_batch("
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS swipe_evidence (date TEXT PRIMARY KEY, raw TEXT NOT NULL);
+                PRAGMA user_version = 2;
+                COMMIT;
+            ")?;
+        }
+        if version < 3 {
+            db.0.execute_batch("
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS projects (
+                    id INTEGER PRIMARY KEY, name TEXT NOT NULL UNIQUE COLLATE NOCASE
+                );
+                INSERT OR IGNORE INTO projects(id, name) VALUES (2, 'Common');
+                WITH legacy_ids(id) AS (
+                    SELECT CAST(item.key AS INTEGER) FROM entries, json_each(entries.data, '$.allocations') item
+                    WHERE json_extract(item.value, '$.minutes') != 0
+                       OR json_extract(item.value, '$.activity') != ''
+                       OR json_extract(item.value, '$.others') != ''
+                    UNION SELECT json_extract(data, '$.project') FROM repositories
+                    UNION SELECT project FROM drafts
+                    UNION SELECT json_extract(data, '$.project') FROM todos
+                    UNION SELECT project FROM punches
+                )
+                INSERT OR IGNORE INTO projects(id, name)
+                SELECT id, 'Imported project ' || (id + 1) FROM legacy_ids WHERE id IN (0, 1);
+                PRAGMA user_version = 3;
+                COMMIT;
+            ")?;
+        }
+        Ok(db)
+    }
+
+    pub fn projects(&self) -> Result<Vec<Project>> {
+        read_projects(&self.0)
+    }
+
+    pub fn save_settings(&mut self, profile: &Profile, changes: &[(Option<usize>, String)]) -> Result<Vec<Project>> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let current = read_projects(&tx)?;
+        let mut renamed = BTreeSet::new();
+        for (id, name) in changes {
+            let name = name.trim();
+            ensure!(!name.is_empty() && name.chars().count() <= 60 && !name.chars().any(char::is_control),
+                "Enter a project name between 1 and 60 characters.");
+            if let Some(id) = id {
+                ensure!(current.iter().any(|project| project.id == *id) && renamed.insert(*id),
+                    "A project changed outside Settings. Reopen Settings and try again.");
+            }
+        }
+        let mut available_names: BTreeSet<_> = current.iter()
+            .filter(|project| !renamed.contains(&project.id))
+            .map(|project| project.name.to_ascii_lowercase()).collect();
+        for (_, name) in changes {
+            ensure!(available_names.insert(name.trim().to_ascii_lowercase()), "A project already uses the name “{}”.", name.trim());
+        }
+        available_names.extend(current.iter().map(|project| project.name.to_ascii_lowercase()));
+        // Vacate old names together to support swaps under SQLite's unique
+        // constraint. The intermediate names live only in this transaction.
+        for id in renamed {
+            let mut temporary = format!("~worklog-project-{id}~");
+            while !available_names.insert(temporary.clone()) {
+                temporary.push('~');
+            }
+            tx.execute("UPDATE projects SET name=? WHERE id=?", params![temporary, id as i64])?;
+        }
+        for (id, name) in changes {
+            if let Some(id) = id {
+                tx.execute("UPDATE projects SET name=? WHERE id=?", params![name.trim(), *id as i64])?;
+            } else {
+                tx.execute("INSERT INTO projects(name) VALUES (?)", [name.trim()])?;
+            }
+        }
+        write_profile(&tx, profile)?;
+        let projects = read_projects(&tx)?;
+        tx.commit()?;
+        Ok(projects)
+    }
+
+    pub fn month(&self, month: NaiveDate) -> Result<Vec<(NaiveDate, Entry)>> {
+        let first = month.with_day(1).context("Invalid report month.")?;
+        let mut rows = Vec::with_capacity(31);
+        for date in first.iter_days().take_while(|date| date.month() == first.month()) {
+            rows.push((date, self.entry(date)?));
+        }
+        Ok(rows)
+    }
+
+    fn entry(&self, date: NaiveDate) -> Result<Entry> {
+        let data: Option<String> = self.0.query_row("SELECT data FROM entries WHERE date = ?", [date.to_string()], |row| row.get(0)).optional()?;
+        Ok(data.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default())
+    }
+
+    pub fn save_entry(&self, date: NaiveDate, entry: &Entry) -> Result<()> {
+        write_entry(&self.0, date, entry)
+    }
+
+    pub fn save_leave(&mut self, entries: &[(NaiveDate, Entry)]) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for (date, entry) in entries {
+            write_entry(&tx, *date, entry)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn import_swipes(&mut self, days: &[SwipeDay]) -> Result<usize> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut count = 0;
+        for day in days {
+            let Some(entry) = &day.entry else { continue };
+            let existing: Option<String> = tx.query_row("SELECT data FROM entries WHERE date=?", [day.date.to_string()], |row| row.get(0)).optional()?;
+            let mut existing: Entry = existing.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default();
+            if existing.login.is_some() || existing.logout.is_some() || existing.leave.is_some() || existing.additions > 0 { continue; }
+            existing.login = entry.login;
+            existing.logout = entry.logout;
+            existing.breaks = entry.breaks;
+            existing.estimated_logout = entry.estimated_logout;
+            write_entry(&tx, day.date, &existing)?;
+            tx.execute("INSERT INTO swipe_evidence(date,raw) VALUES (?,?)",
+                params![day.date.to_string(), serde_json::to_string(&day.evidence)?])?;
+            count += 1;
+        }
+        tx.commit()?;
+        Ok(count)
+    }
+
+    pub fn repositories(&self) -> Result<Vec<Repository>> {
+        self.objects("SELECT data FROM repositories ORDER BY path")
+    }
+
+    pub fn save_repository(&self, repo: &Repository) -> Result<()> {
+        self.0.execute("INSERT INTO repositories(path,data) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
+            params![repo.path, serde_json::to_string(repo)?])?;
+        Ok(())
+    }
+
+    pub fn pending(&self) -> Result<Vec<SavedDraft>> {
+        let mut query = self.0.prepare("SELECT id,data FROM drafts WHERE state='pending' ORDER BY date DESC,id")?;
+        let rows = query.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?)))?;
+        rows.map(|row| {
+            let (id, data) = row?;
+            Ok(SavedDraft { id, draft: serde_json::from_str(&data)? })
+        }).collect()
+    }
+
+    pub fn add_drafts(&mut self, drafts: &[Draft]) -> Result<()> {
+        let tx = self.0.transaction()?;
+        for draft in drafts {
+            add_draft(&tx, draft)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn dismiss_draft(&self, id: i64) -> Result<()> {
+        self.0.execute("UPDATE drafts SET state='dismissed' WHERE id=? AND state='pending'", [id])?;
+        Ok(())
+    }
+
+    pub fn apply_draft(&mut self, id: i64, activity: &str) -> Result<()> {
+        ensure!(!activity.trim().is_empty(), "Enter an activity description.");
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let data: String = tx.query_row("SELECT data FROM drafts WHERE id=? AND state='pending'", [id], |row| row.get(0))
+            .context("This draft is no longer pending.")?;
+        let draft: Draft = serde_json::from_str(&data)?;
+        let existing: Option<String> = tx.query_row("SELECT data FROM entries WHERE date=?", [draft.work_date.to_string()], |row| row.get(0)).optional()?;
+        let mut entry: Entry = existing.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default();
+        ensure!(entry.leave.is_none(), "Remove leave before applying an activity to this day.");
+        let allocation = entry.allocation_mut(draft.project);
+        if allocation.activity.trim().is_empty() {
+            allocation.activity = activity.trim().to_owned();
+        } else if allocation.activity.trim() != activity.trim() {
+            allocation.activity.push('\n');
+            allocation.activity.push_str(activity.trim());
+        }
+        write_entry(&tx, draft.work_date, &entry)?;
+        tx.execute("UPDATE drafts SET state='applied' WHERE id=?", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn profile(&self) -> Result<Profile> {
+        let data: Option<String> = self.0.query_row("SELECT data FROM settings WHERE key='profile'", [], |row| row.get(0)).optional()?;
+        Ok(data.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default())
+    }
+
+    pub fn save_profile(&self, profile: &Profile) -> Result<()> {
+        write_profile(&self.0, profile)
+    }
+
+    pub fn todos(&self) -> Result<Vec<Todo>> {
+        self.objects("SELECT data FROM todos ORDER BY id DESC")
+    }
+
+    pub fn add_todo(&mut self, mut todo: Todo) -> Result<()> {
+        let tx = self.0.transaction()?;
+        tx.execute("INSERT INTO todos(data) VALUES ('{}')", [])?;
+        todo.id = tx.last_insert_rowid();
+        write_todo(&tx, &todo)?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn save_todo(&self, todo: &Todo) -> Result<()> { write_todo(&self.0, todo) }
+
+    pub fn punch_in(&mut self, project: usize, task_id: Option<i64>) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let task = task_id.map(|id| {
+            let data: String = tx.query_row("SELECT data FROM todos WHERE id=?", [id], |row| row.get(0))?;
+            serde_json::from_str::<Todo>(&data).map_err(anyhow::Error::from)
+        }).transpose()?;
+        let project = task.as_ref().map_or(project, |task| task.project);
+        ensure!(!tx.query_row("SELECT EXISTS(SELECT 1 FROM punches WHERE end IS NULL)", [], |row| row.get::<_, bool>(0))?,
+            "Punch out of the current session before starting another.");
+        if let Some(mut task) = task {
+            ensure!(task.status != TaskStatus::Done, "Move the task back to To do before tracking it.");
+            tx.execute("INSERT INTO punches(project,task_id,task_title,start) VALUES (?,?,?,?)",
+                params![project as i64, task_id, task.title, Utc::now().to_rfc3339()])?;
+            task.status = TaskStatus::InProgress;
+            write_todo(&tx, &task)?;
+        } else {
+            tx.execute("INSERT INTO punches(project,start) VALUES (?,?)", params![project as i64, Utc::now().to_rfc3339()])?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn punch_out(&self) -> Result<()> {
+        ensure!(self.0.execute("UPDATE punches SET end=? WHERE end IS NULL", [Utc::now().to_rfc3339()])? == 1, "No session is running.");
+        Ok(())
+    }
+
+    pub fn punches(&self) -> Result<Vec<Punch>> {
+        let mut query = self.0.prepare("SELECT project,task_title,start,end FROM punches ORDER BY id DESC LIMIT 100")?;
+        let rows = query.query_map([], |row| Ok((row.get::<_, u16>(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)))?;
+        rows.map(|row| {
+            let (project, task_title, start, end) = row?;
+            Ok(Punch { project: usize::from(project), task_title, start: start.parse()?, end: end.map(|value| value.parse()).transpose()? })
+        }).collect()
+    }
+
+    fn objects<T: serde::de::DeserializeOwned>(&self, sql: &str) -> Result<Vec<T>> {
+        let mut query = self.0.prepare(sql)?;
+        let rows = query.query_map([], |row| row.get::<_, String>(0))?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+}
+
+fn read_projects(db: &Connection) -> Result<Vec<Project>> {
+    let mut query = db.prepare("SELECT id,name FROM projects ORDER BY id")?;
+    let rows = query.query_map([], |row| {
+        Ok(Project { id: usize::from(row.get::<_, u16>(0)?), name: row.get(1)? })
+    })?;
+    Ok(rows.collect::<rusqlite::Result<_>>()?)
+}
+
+fn write_profile(db: &Connection, profile: &Profile) -> Result<()> {
+    db.execute("INSERT INTO settings(key,data) VALUES ('profile',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+        [serde_json::to_string(profile)?])?;
+    Ok(())
+}
+
+fn write_todo(db: &Connection, todo: &Todo) -> Result<()> {
+    ensure!(db.execute("UPDATE todos SET data=? WHERE id=?", params![serde_json::to_string(todo)?, todo.id])? == 1, "Task was removed.");
+    Ok(())
+}
+
+fn write_entry(db: &Connection, date: NaiveDate, entry: &Entry) -> Result<()> {
+    entry.validate()?;
+    db.execute("INSERT INTO entries(date,data) VALUES (?,?) ON CONFLICT(date) DO UPDATE SET data=excluded.data",
+        params![date.to_string(), serde_json::to_string(entry)?])?;
+    Ok(())
+}
+
+fn add_draft(db: &Connection, draft: &Draft) -> Result<()> {
+    db.execute("INSERT INTO drafts(date,project,identity,data) VALUES (?,?,?,?) ON CONFLICT(date,project,identity) DO NOTHING",
+        params![draft.work_date.to_string(), draft.project as i64, draft.identity, serde_json::to_string(draft)?])?;
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_profile_follows_system_until_a_theme_is_saved() -> Result<()> {
+        let store = Store::open(Path::new(":memory:"))?;
+        store.0.execute(
+            "INSERT INTO settings(key,data) VALUES ('profile',?)",
+            [r#"{"timezone":"Asia/Kolkata"}"#],
+        )?;
+        let profile = store.profile()?;
+        assert_eq!(profile.theme, ThemePreference::System);
+        assert!(!profile.sidebar_collapsed);
+        store.save_profile(&Profile { theme: ThemePreference::Dark, sidebar_collapsed: true, ..profile })?;
+        let saved = store.profile()?;
+        assert_eq!((saved.theme, saved.timezone, saved.sidebar_collapsed),
+            (ThemePreference::Dark, chrono_tz::Asia::Kolkata, true));
+        Ok(())
+    }
+
+    #[test]
+    fn invalid_project_changes_leave_all_settings_untouched() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let profile = Profile { theme: ThemePreference::Dark, ..Profile::default() };
+        let changes = [(None, "Release".to_owned()), (None, "COMMON".to_owned())];
+        assert!(store.save_settings(&profile, &changes).is_err());
+        assert_eq!(store.profile()?.theme, ThemePreference::System);
+        assert_eq!(store.projects()?.into_iter().map(|project| project.name).collect::<Vec<_>>(), ["Common"]);
+        Ok(())
+    }
+
+    #[test]
+    fn applying_settings_can_swap_project_names_without_changing_ids() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let profile = Profile::default();
+        let projects = store.save_settings(&profile, &[(None, "Release".into())])?;
+        let first = projects[0].id;
+        let second = projects[1].id;
+        let projects = store.save_settings(&profile, &[(Some(first), "Release".into()), (Some(second), "Common".into())])?;
+        assert_eq!(projects.into_iter().map(|project| (project.id, project.name)).collect::<Vec<_>>(),
+            [(first, "Release".into()), (second, "Common".into())]);
+        Ok(())
+    }
+}
+

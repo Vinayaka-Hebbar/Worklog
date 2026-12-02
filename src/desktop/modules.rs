@@ -1,0 +1,565 @@
+use std::path::PathBuf;
+
+use anyhow::{Context as _, Result, ensure};
+use gpui_kit::component::{
+    WindowExt as _,
+    dialog::{DialogAction, DialogClose, DialogFooter},
+    scroll::ScrollableElement as _,
+};
+
+use super::*;
+use crate::{
+    evidence,
+    store::TaskStatus,
+    swipes::{self, Mapping, SwipeDay},
+    timesheet::{Leave, hours, month_totals, signed_hours},
+};
+
+impl Desktop {
+    pub(super) fn today(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let active = self.active_punch();
+        let active_tasks = self.todos.iter().filter(|task| task.status != TaskStatus::Done).count();
+        let month = self.month.format("%B %Y");
+        let totals = month_totals(&self.days);
+        let recent = panel_body().when(self.punches.iter().all(|punch| punch.end.is_none()), |body| {
+            body.child(muted("No completed sessions yet.", cx))
+        }).children(self.punches.iter().filter(|punch| punch.end.is_some()).take(5)
+            .map(|punch| div().child(self.punch_description(punch))));
+        module("today").child(h_flex().gap_3().items_start()
+            .child(panel(cx).flex_grow(1.35).flex_basis(px(0.)).min_w_0()
+                .child(panel_header("Current work", cx).child(status_badge(if active.is_some() { "Clocked in" } else { "Clocked out" }, cx)))
+                .child(panel_body()
+                    .when_some(active, |body, punch| body.child(title(punch.task_title.clone().unwrap_or_else(|| "Project session".into()))))
+                    .child(if let Some(punch) = active {
+                        div().child(field("Project", div().child(self.project_name(punch.project).to_owned())))
+                    } else {
+                        div().child(field("Project", fixed_width_select(&self.punch_project, px(180.), "Punch project")))
+                    })
+                    .child(h_flex().gap_2()
+                        .child(command_button("today-punch").primary().icon(IconName::Clock)
+                            .label(if active.is_some() { "Punch out" } else { "Punch in" })
+                            .on_click(cx.listener(|this, _, _, cx| this.toggle_punch(cx))))
+                        .child(command_button("today-open-board").label("Open board")
+                            .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Todos, cx)))))
+                    .when_some(active, |body, punch| body.child(muted(format!("Started {}", punch.start.with_timezone(&self.profile.timezone).format("%d %b %H:%M")), cx))))
+                .child(panel_header("Recent sessions", cx).border_t_1()
+                    .child(command_button("open-punch-log").label("View log")
+                        .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Punches, cx)))))
+                .child(recent))
+            .child(panel(cx).flex_grow(1.).flex_basis(px(0.)).min_w(px(240.))
+                .child(panel_header("Work to review", cx))
+                .child(panel_body()
+                    .child(review_link("Timesheet", format!("{month} · {} h recorded", hours(totals.actual)),
+                        command_button("today-month").label("Open month")
+                            .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Timesheet, cx))), cx))
+                    .child(review_link("AI drafts", format!("{} pending", self.drafts.len()),
+                        command_button("today-drafts").label("View drafts")
+                            .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Drafts, cx))), cx))
+                    .child(review_link("Task board", format!("{active_tasks} open"),
+                        command_button("today-todos").label("View board")
+                            .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Todos, cx))), cx)))))
+    }
+
+    pub(super) fn repositories(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        module("repositories")
+            .child(h_flex().justify_between().gap_2()
+                .child(title("Repository mappings"))
+                .child(command_button("connect-repo").label("Connect repository…").icon(IconName::Plus)
+                    .on_click(cx.listener(|this, _, window, cx| this.add_repository(window, cx)))))
+            .child(card(cx)
+                .child(h_flex().justify_between().gap_2()
+                    .child(format!("Evidence for {}", self.selected.format("%d %B %Y")))
+                    .child(command_button("git-scan").label("Scan selected day").icon(IconName::Scan)
+                        .loading(self.scanning).disabled(self.scanning || self.repositories.is_empty())
+                        .on_click(cx.listener(|this, _, _, cx| this.scan(cx)))))
+                .when(self.repositories.is_empty(), |body| body.child("Connect a local Git working tree to scan for matching commits.")))
+            .children(self.repositories.iter().map(|repo| {
+                card(cx).child(title(format!("{} · {}", repo.name, self.project_name(repo.project))))
+                    .child(repo.path.clone()).child(format!("Authors · {}", repo.authors))
+            }))
+    }
+
+    fn add_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let name = input("", window, cx);
+        let path = input("", window, cx);
+        let authors = input("vh37104", window, cx);
+        let projects = self.projects.clone();
+        let project = choice(project_choices(&projects, None), window, cx);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (name, path, authors, project, view) = (name.clone(), path.clone(), authors.clone(), project.clone(), view.clone());
+            let projects = projects.clone();
+            dialog.title("Connect repository")
+                .child(v_flex().gap_3()
+                    .child(entry_field("Display name", &name))
+                    .child(entry_field("Working tree path", &path))
+                    .child(field("Project", select(&project)))
+                    .child(entry_field("Author names or emails, comma separated", &authors)))
+                .footer(confirm_footer("Connect"))
+                .on_ok(move |_, window, cx| {
+                    let Some(selected) = projects.get(selected_index(&project, cx)) else {
+                        window.push_notification("Add a project in Settings first.", cx);
+                        return false;
+                    };
+                    let repo = Repository {
+                        name: value(&name, cx), path: value(&path, cx),
+                        project: selected.id, authors: value(&authors, cx),
+                    };
+                    if repo.name.is_empty() || repo.path.is_empty() || !repo.authors.split(',').any(|author| !author.trim().is_empty()) {
+                        window.push_notification("Enter a name, working tree path, and at least one author.", cx);
+                        return false;
+                    }
+                    let view = view.clone();
+                    let work = cx.background_spawn(async move {
+                        evidence::check_repository(&PathBuf::from(&repo.path))?;
+                        Ok::<_, anyhow::Error>(repo)
+                    });
+                    let _ = view.update(cx, |this, cx| this.report(Ok(()), "Checking repository…", cx));
+                    cx.spawn(async move |cx| {
+                        let result = work.await;
+                        let _ = view.update(cx, |this, cx| {
+                            let result = result.and_then(|repo| this.store.save_repository(&repo)).and_then(|()| this.reload(cx));
+                            this.report(result, "Repository connected.", cx);
+                        });
+                    }).detach();
+                    true
+                })
+        });
+    }
+
+    fn scan(&mut self, cx: &mut Context<Self>) {
+        self.scanning = true;
+        let repositories = self.repositories.clone();
+        let date = self.selected;
+        let timezone = self.profile.timezone;
+        self.report(Ok(()), format!("Scanning Git history for {}…", date.format("%d %B")), cx);
+        let work = cx.background_spawn(async move { evidence::scan(&repositories, date, timezone) });
+        cx.spawn(async move |view, cx| {
+            let result = work.await;
+            let _ = view.update(cx, |this, cx| {
+                this.scanning = false;
+                let count = result.as_ref().map_or(0, Vec::len);
+                let result = result.and_then(|drafts| this.store.add_drafts(&drafts)).and_then(|()| this.reload(cx));
+                this.report(result, format!("Found {count} matching commits for {}.", date.format("%d %B")), cx);
+            });
+        }).detach();
+    }
+
+    pub(super) fn drafts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let body = panel_body()
+            .when(self.drafts.is_empty(), |body| body
+                .child(title("No pending drafts"))
+                .child(muted("Scan a connected repository for the selected timesheet day.", cx))
+                .child(h_flex().gap_2().child(command_button("drafts-repos").label("Open repositories")
+                    .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Repositories, cx))))))
+            .children(self.drafts.iter().map(|saved| {
+                let draft = &saved.draft;
+                let selected = saved.clone();
+                let id = saved.id;
+                v_flex().gap_2().p_3().rounded(px(5.)).border_1()
+                    .border_color(cx.theme().table_active).bg(cx.theme().table_hover)
+                    .child(h_flex().justify_between().gap_2()
+                        .child(title(format!("{} · {}", draft.work_date.format("%d %B %Y"), self.project_name(draft.project))))
+                        .child(status_badge("Git evidence", cx)))
+                    .child(draft.activity.clone())
+                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
+                        "{} · {} · {}", draft.repository, draft.author, draft.commit
+                    )))
+                    .child(div().text_xs().child(format!("Commit date {} · Work date uses author time", draft.commit_date.format("%d %B %Y %H:%M %:z"))))
+                    .child(div().text_xs().child(draft.files.join(" · ")))
+                    .child(h_flex().gap_2()
+                        .child(command_button(("review-draft", id as usize)).primary().label("Review activity…")
+                            .on_click(cx.listener(move |this, _, window, cx| this.review_draft(&selected, window, cx))))
+                        .child(command_button(("dismiss-draft", id as usize)).label("Dismiss")
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let result = this.store.dismiss_draft(id).and_then(|()| this.reload(cx));
+                                this.report(result, "Draft dismissed.", cx);
+                            }))))
+            }));
+        module("drafts").child(panel(cx)
+            .child(panel_header("Draft review", cx).child(status_badge(format!("{} pending", self.drafts.len()), cx)))
+            .child(body))
+    }
+
+    fn review_draft(&mut self, saved: &SavedDraft, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_switch_day(cx) { return; }
+        let activity = textarea(&saved.draft.activity, window, cx);
+        let id = saved.id;
+        let date = saved.draft.work_date;
+        let project = self.project_name(saved.draft.project).to_owned();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (activity, view) = (activity.clone(), view.clone());
+            dialog.title("Review activity")
+                .child(v_flex().gap_3()
+                    .child(format!("{project} · {}", date.format("%d %B %Y")))
+                    .child(field("Activity description", Textarea::new(&activity)))
+                    .child("Applying adds the description to the project’s existing activity."))
+                .footer(confirm_footer("Apply activity"))
+                .on_ok(move |_, window, cx| {
+                    let activity = activity.read(cx).value();
+                    view.update(cx, |this, cx| {
+                        let result = this.store.apply_draft(id, &activity).and_then(|()| this.reload(cx));
+                        if let Err(error) = result {
+                            window.push_notification(format!("{error:#}"), cx);
+                            return false;
+                        }
+                        if this.open_date(date, window, cx) {
+                            this.load_editor(window, cx);
+                            this.select_view(View::Timesheet, cx);
+                        }
+                        this.report(Ok(()), "Activity applied.", cx)
+                    }).unwrap_or(false)
+                })
+        });
+    }
+
+    pub(super) fn punch_log(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        module("punch-log").child(title("Punch clock"))
+            .when(self.punches.is_empty(), |body| body.child("Punch in to start the first session."))
+            .children(self.punches.iter().map(|punch| card(cx).child(self.punch_description(punch))))
+    }
+
+    fn punch_description(&self, punch: &Punch) -> String {
+        let start = punch.start.with_timezone(&self.profile.timezone);
+        let project = self.project_name(punch.project);
+        let task = punch.task_title.as_deref().unwrap_or("Project session");
+        let (end, elapsed) = match punch.end {
+            Some(end) => (
+                end.with_timezone(&self.profile.timezone).format("%d %b %H:%M").to_string(),
+                format!("{} min", (end - punch.start).num_minutes().max(0)),
+            ),
+            None => ("Running".to_owned(), elapsed_text(punch.start, Utc::now())),
+        };
+        format!("{task} · {project} · {} → {end} · {elapsed}", start.format("%d %b %H:%M"))
+    }
+
+    pub(super) fn history(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let totals = month_totals(&self.days);
+        let differences = self.days.iter().map(|(date, entry)| entry.totals(*date).allocation_variance());
+        let (unallocated, overallocated) = differences.fold((0, 0), |(less, more), difference| {
+            (less + difference.max(0), more + (-difference).max(0))
+        });
+        module("history").child(title("History"))
+            .child(card(cx)
+                .child(h_flex().gap_2()
+                    .child(command_button("history-prev").icon(IconName::ChevronLeft).tooltip("Previous month")
+                        .on_click(cx.listener(|view, _, window, cx| view.change_month(-1, window, cx))))
+                    .child(title(self.month.format("%B %Y").to_string()))
+                    .child(command_button("history-next").icon(IconName::ChevronRight).tooltip("Next month")
+                        .on_click(cx.listener(|view, _, window, cx| view.change_month(1, window, cx)))))
+                .child(format!("{} h actual · {} h target · {} h variance", hours(totals.actual), hours(totals.target), signed_hours(totals.target_variance())))
+                .child(format!("{} h unallocated · {} h overallocated", hours(unallocated), hours(overallocated)))
+                .children(self.projects.iter().map(|project| {
+                    let minutes = self.days.iter().filter(|(_, entry)| entry.leave.is_none())
+                        .filter_map(|(_, entry)| entry.allocations.get(project.id)).map(|allocation| allocation.minutes).sum();
+                    div().child(format!("{} · {} h", project.name, hours(minutes)))
+                }))
+                .child(command_button("history-open").label("Open timesheet")
+                    .on_click(cx.listener(|view, _, _, cx| view.select_view(View::Timesheet, cx)))))
+    }
+
+    pub(super) fn todos(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        module("todos")
+            .child(h_flex().justify_between().child(title("Todos"))
+                .child(command_button("add-task").label("Add task…").icon(IconName::Plus)
+                    .on_click(cx.listener(|this, _, window, cx| this.add_todo(window, cx)))))
+            .child(h_flex().items_start().gap_3().children(
+                [("To do", TaskStatus::Todo), ("In progress", TaskStatus::InProgress), ("Done", TaskStatus::Done)]
+                    .into_iter().map(|(label, status)| {
+                        v_flex().flex_1().min_w_0().gap_2().child(title(label))
+                            .children(self.todos.iter().filter(move |task| task.status == status)
+                                .map(|task| self.task_card(task, cx)))
+                    }),
+            ))
+    }
+
+    fn task_card(&self, task: &Todo, cx: &mut Context<Self>) -> Div {
+        let id = task.id;
+        let next = match task.status {
+            TaskStatus::Todo => TaskStatus::InProgress,
+            TaskStatus::InProgress => TaskStatus::Done,
+            TaskStatus::Done => TaskStatus::Todo,
+        };
+        let next_label = match next {
+            TaskStatus::InProgress => "Move to In progress",
+            TaskStatus::Done => "Mark done",
+            TaskStatus::Todo => "Move to To do",
+        };
+        card(cx).child(div().font_semibold().child(task.title.clone()))
+            .child(self.project_name(task.project).to_owned())
+            .when_some(task.due, |card, due| card.child(format!("Due {}", due.format("%d %b %Y"))))
+            .when(!task.notes.is_empty(), |card| card.child(task.notes.clone()))
+            .child(v_flex().gap_2()
+                .when(task.status != TaskStatus::Done, |actions| actions.child(
+                    command_button(("track-task", id as usize)).label("Start tracking")
+                        .disabled(self.active_punch().is_some())
+                        .on_click(cx.listener(move |view, _, _, cx| {
+                            let result = view.store.punch_in(0, Some(id)).and_then(|()| view.reload(cx));
+                            view.report(result, "Task session started.", cx);
+                        }))
+                ))
+                .child(command_button(("move-task", id as usize)).label(next_label)
+                    .on_click(cx.listener(move |view, _, _, cx| {
+                        let result = view.todos.iter().find(|task| task.id == id).cloned().context("Task was removed.")
+                            .and_then(|mut task| { task.status = next; view.store.save_todo(&task) })
+                            .and_then(|()| view.reload(cx));
+                        view.report(result, "Task status updated.", cx);
+                    }))))
+    }
+
+    fn add_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let title = input("", window, cx);
+        let due = input("", window, cx);
+        let notes = input("", window, cx);
+        let projects = self.projects.clone();
+        let project = choice(project_choices(&projects, None), window, cx);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (title, due, notes, project, view) = (title.clone(), due.clone(), notes.clone(), project.clone(), view.clone());
+            let projects = projects.clone();
+            dialog.title("Add task").child(v_flex().gap_3()
+                .child(entry_field("Task title", &title)).child(field("Project", select(&project)))
+                .child(entry_field("Due date · YYYY-MM-DD", &due)).child(entry_field("Notes", &notes)))
+                .footer(confirm_footer("Add task")).on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let result = (|| {
+                            let title = value(&title, cx);
+                            ensure!(!title.is_empty(), "Enter a task title.");
+                            let due = value(&due, cx);
+                            let due = (!due.is_empty()).then(|| NaiveDate::parse_from_str(&due, "%Y-%m-%d")).transpose()
+                                .context("Enter the due date as YYYY-MM-DD.")?;
+                            let project = projects.get(selected_index(&project, cx)).context("Add a project in Settings first.")?;
+                            this.store.add_todo(Todo { id: 0, title, due, notes: value(&notes, cx),
+                                project: project.id, status: TaskStatus::Todo })?;
+                            this.reload(cx)
+                        })();
+                        dialog_result(this, result, "Task added.", window, cx)
+                    }).unwrap_or(false)
+                })
+        });
+    }
+
+    pub(super) fn open_leave(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_switch_day(cx) { return; }
+        let date = self.selected.to_string();
+        let start = input(&date, window, cx);
+        let end = input(&date, window, cx);
+        let kind = choice(vec!["Sick leave", "Vacation", "Restricted holiday", "Public holiday"], window, cx);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (start, end, kind, view) = (start.clone(), end.clone(), kind.clone(), view.clone());
+            dialog.title("Record leave").child(v_flex().gap_3()
+                .child(field("Leave code", select(&kind)))
+                .child(entry_field("Start date · YYYY-MM-DD", &start))
+                .child(entry_field("End date · YYYY-MM-DD", &end)))
+                .footer(confirm_footer("Preview dates")).on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        let preview = (|| {
+                            let start = NaiveDate::parse_from_str(&value(&start, cx), "%Y-%m-%d").context("Enter a valid start date.")?;
+                            let end = NaiveDate::parse_from_str(&value(&end, cx), "%Y-%m-%d").context("Enter a valid end date.")?;
+                            ensure!(start <= end, "End date must be on or after the start date.");
+                            ensure!(start >= this.month && end.year() == this.month.year() && end.month() == this.month.month(),
+                                "Choose dates in the open month.");
+                            let leave = [Leave::Sick, Leave::Vacation, Leave::Restricted, Leave::Public][selected_index(&kind, cx)];
+                            let days: Vec<_> = this.days.iter().filter(|(date, entry)| {
+                                *date >= start && *date <= end && date.weekday().number_from_monday() <= 5 && entry.leave != Some(Leave::Public)
+                            }).map(|(date, entry)| {
+                                let mut entry = entry.clone();
+                                entry.leave = Some(leave);
+                                (*date, entry)
+                            }).collect();
+                            ensure!(!days.is_empty(), "No working days are eligible in this range.");
+                            Ok::<_, anyhow::Error>(days)
+                        })();
+                        match preview {
+                            Ok(days) => {
+                                this.preview_leave(days, window, cx);
+                                true
+                            }
+                            Err(error) => {
+                                window.push_notification(format!("{error:#}"), cx);
+                                false
+                            }
+                        }
+                    }).unwrap_or(false)
+                })
+        });
+    }
+
+    fn preview_leave(&self, days: Vec<(NaiveDate, Entry)>, window: &mut Window, cx: &mut Context<Self>) {
+        let view = cx.entity().downgrade();
+        window.defer(cx, move |window, cx| {
+            window.open_dialog(cx, move |dialog, _, _| {
+                let (days, view) = (days.clone(), view.clone());
+                let dates = days.iter().map(|(date, _)| date.format("%d %b").to_string()).collect::<Vec<_>>().join(", ");
+                let affected = days.iter().filter(|(_, entry)| entry.login.is_some() || entry.additions > 0
+                    || entry.allocations.iter().any(|item| item.minutes > 0 || !item.activity.is_empty())).count();
+                dialog.title("Confirm leave")
+                    .child(v_flex().gap_3().child(dates)
+                        .when(affected > 0, |content| content.child(format!("{affected} days have existing work. Remove leave to restore the underlying entries."))))
+                    .footer(confirm_footer("Record leave")).on_ok(move |_, window, cx| {
+                        view.update(cx, |this, cx| {
+                            let result = this.store.save_leave(&days).and_then(|()| this.reload(cx));
+                            if result.is_ok() { this.load_editor(window, cx); }
+                            dialog_result(this, result, "Leave recorded.", window, cx)
+                        }).unwrap_or(false)
+                    })
+            });
+        });
+    }
+
+    pub(super) fn open_swipes(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.can_switch_day(cx) { return; }
+        let path = input("", window, cx);
+        let date = input("Date", window, cx);
+        let time = input("Time", window, cx);
+        let format = input("%Y-%m-%d", window, cx);
+        let breaks = input("30", window, cx);
+        let rounding = choice(vec!["Keep recorded minute", "Floor to ten minutes"], window, cx);
+        let fallback = choice(vec!["Skip missing logout", "Estimate eight hours"], window, cx);
+        let view = cx.entity().downgrade();
+        let month = self.month;
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (path, date, time, format, breaks, rounding, fallback, view) =
+                (path.clone(), date.clone(), time.clone(), format.clone(), breaks.clone(), rounding.clone(), fallback.clone(), view.clone());
+            dialog.title("Import swipe CSV").child(v_flex().gap_2()
+                .child(entry_field("CSV file path", &path))
+                .child(entry_field("Date column", &date)).child(entry_field("Time column", &time))
+                .child(entry_field("CSV date format", &format)).child(entry_field("Break minutes", &breaks))
+                .child(field("Rounding", select(&rounding))).child(field("Missing logout", select(&fallback))))
+                .footer(confirm_footer("Preview import")).on_ok(move |_, window, cx| {
+                    let Ok(break_minutes) = value(&breaks, cx).parse() else {
+                        window.push_notification("Enter a whole number for the break.", cx);
+                        return false;
+                    };
+                    let file = PathBuf::from(value(&path, cx));
+                    if file.as_os_str().is_empty() {
+                        window.push_notification("Enter the CSV file path.", cx);
+                        return false;
+                    }
+                    let mapping = Mapping {
+                        date: value(&date, cx), time: value(&time, cx), date_format: value(&format, cx),
+                        floor_to_ten: selected_index(&rounding, cx) == 1, break_minutes,
+                        estimate_missing_logout: selected_index(&fallback, cx) == 1,
+                    };
+                    let view = view.clone();
+                    let _ = view.update(cx, |view, cx| view.report(Ok(()), "Reading swipe CSV…", cx));
+                    let work = cx.background_spawn(async move { swipes::read(&file, &mapping) });
+                    window.spawn(cx, async move |cx| {
+                        let result = work.await;
+                        let _ = cx.update(|window, cx| view.update(cx, |view, cx| {
+                            if view.month != month || !view.can_switch_day(cx) {
+                                window.push_notification("Return to the original month and reopen the swipe import.", cx);
+                                return;
+                            }
+                            match result {
+                                Ok(mut days) => {
+                                    days.retain(|day| day.date.year() == month.year() && day.date.month() == month.month());
+                                    view.preview_swipes(days, window, cx);
+                                }
+                                Err(error) => {
+                                    window.push_notification(format!("{error:#}"), cx);
+                                    view.report(Err(error), "", cx);
+                                }
+                            }
+                        }));
+                    }).detach();
+                    true
+                })
+        });
+    }
+
+    fn preview_swipes(&mut self, mut days: Vec<SwipeDay>, window: &mut Window, cx: &mut Context<Self>) {
+        for day in &mut days {
+            if self.days.iter().any(|(date, entry)| *date == day.date &&
+                (entry.login.is_some() || entry.leave.is_some() || entry.additions > 0)) {
+                day.entry = None;
+                day.note.push_str("Existing times or leave. Skipped.");
+            }
+        }
+        let count = days.iter().filter(|day| day.entry.is_some()).count();
+        let view = cx.entity().downgrade();
+        self.report(Ok(()), "", cx);
+        window.open_dialog(cx, move |dialog, _, _| {
+            let view = view.clone();
+            let days = days.clone();
+            let preview = div().id("swipe-preview").max_h(px(330.)).overflow_y_scrollbar()
+                .children(days.iter().map(|day| {
+                    let raw = day.evidence.iter().map(|event| format!("#{} {}", event.row, event.time)).collect::<Vec<_>>().join(", ");
+                    let interval = day.entry.as_ref().map_or_else(|| "Skipped".into(), |entry| format!("{}–{}",
+                        crate::timesheet::time_text(entry.login), crate::timesheet::time_text(entry.logout)));
+                    v_flex().gap_1().py_2()
+                        .child(format!("{} · {interval}", day.date))
+                        .child(div().text_xs().child(raw))
+                        .when(!day.note.is_empty(), |row| row.child(div().text_xs().child(day.note.clone())))
+                }));
+            dialog.title("Preview swipe import")
+                .child(v_flex().gap_2().child(format!("{count} eligible days in the open month.")).child(preview))
+                .footer(DialogFooter::new().gap_2()
+                    .child(DialogClose::new().child(command_button("cancel-swipes").label("Cancel")))
+                    .child(DialogAction::new().child(command_button("confirm-swipes").label("Import eligible days").primary().disabled(count == 0))))
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if count == 0 || !this.can_switch_day(cx) { return false; }
+                        let result = this.store.import_swipes(&days);
+                        match result {
+                            Ok(imported) => {
+                                let result = this.reload(cx);
+                                if result.is_ok() { this.load_editor(window, cx); }
+                                dialog_result(this, result, &format!("Imported {imported} days."), window, cx)
+                            }
+                            Err(error) => dialog_result(this, Err(error), "", window, cx),
+                        }
+                    }).unwrap_or(false)
+                })
+        });
+    }
+}
+
+fn value(input: &Entity<InputState>, cx: &App) -> String { input.read(cx).value().trim().to_owned() }
+
+fn dialog_result(view: &mut Desktop, result: Result<()>, message: &str, window: &mut Window, cx: &mut Context<Desktop>) -> bool {
+    if let Err(error) = &result { window.push_notification(format!("{error:#}"), cx); }
+    view.report(result, message, cx)
+}
+
+pub(super) fn confirm_footer(label: &'static str) -> DialogFooter {
+    DialogFooter::new().gap_2()
+        .child(DialogClose::new().child(command_button("cancel").label("Cancel")))
+        .child(DialogAction::new().child(command_button("confirm").label(label).primary()))
+}
+
+fn title(text: impl Into<SharedString>) -> Div { div().text_base().font_semibold().child(text.into()) }
+
+fn module(id: &'static str) -> impl ParentElement + IntoElement {
+    v_flex().id(id).flex_1().min_h_0().min_w_0().gap_3().p_4().overflow_y_scrollbar()
+}
+
+fn card(cx: &App) -> Div {
+    v_flex().p_3().gap_3().border_1().rounded_md().border_color(cx.theme().border).bg(cx.theme().background)
+}
+
+fn panel(cx: &App) -> Div {
+    v_flex().rounded(px(6.)).border_1().border_color(cx.theme().border).bg(cx.theme().background)
+}
+
+fn panel_header(label: impl Into<SharedString>, cx: &App) -> Div {
+    h_flex().min_h(px(43.)).px_3().gap_2().justify_between().border_b_1().border_color(cx.theme().border)
+        .child(div().text_size(px(13.)).font_semibold().child(label.into()))
+}
+
+fn panel_body() -> Div {
+    v_flex().p_3().gap_2()
+}
+
+fn muted(label: impl Into<SharedString>, cx: &App) -> Div {
+    div().text_size(px(12.)).text_color(cx.theme().muted_foreground).child(label.into())
+}
+
+fn review_link(label: &'static str, summary: impl Into<SharedString>, button: Button, cx: &App) -> Div {
+    h_flex().justify_between().gap_3().py_1()
+        .child(v_flex().gap_1().min_w_0()
+            .child(div().text_size(px(13.)).font_semibold().child(label)).child(muted(summary, cx)))
+        .child(button.flex_shrink_0())
+}

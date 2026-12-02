@@ -3,4 +3,23 @@ name = "Worklog"
 version = "0.1.0"
 edition = "2024"
 
+[build-dependencies]
+embed-resource = "=3.0.12"
+
 [dependencies]
+anyhow = "1"
+chrono = { version = "0.4", features = ["serde"] }
+chrono-tz = { version = "0.10", features = ["serde"] }
+csv = "1"
+directories = "6"
+gpui-kit = "=0.12.0"
+keyring = { version = "3.6", features = ["apple-native", "windows-native", "sync-secret-service", "crypto-rust"] }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.38", features = ["bundled"] }
+rust_xlsxwriter = { version = "0.95", features = ["chrono"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+raw-window-handle = "0.6"
+windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Dwm"] }
