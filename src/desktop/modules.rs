@@ -60,70 +60,151 @@ impl Desktop {
                             .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Todos, cx))), cx)))))
     }
 
-    pub(super) fn repositories(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        module("repositories")
+    pub(super) fn projects(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        module("projects")
             .child(h_flex().justify_between().gap_2()
-                .child(title("Repository mappings"))
-                .child(command_button("connect-repo").label("Connect repository…").icon(IconName::Plus)
-                    .on_click(cx.listener(|this, _, window, cx| this.add_repository(window, cx)))))
+                .child(title("Projects"))
+                .child(command_button("new-project").primary().label("Add project…").icon(IconName::Plus)
+                    .on_click(cx.listener(|this, _, window, cx| this.add_project(window, cx)))))
             .child(card(cx)
                 .child(h_flex().justify_between().gap_2()
                     .child(format!("Evidence for {}", self.selected.format("%d %B %Y")))
                     .child(command_button("git-scan").label("Scan selected day").icon(IconName::Scan)
                         .loading(self.scanning).disabled(self.scanning || self.repositories.is_empty())
                         .on_click(cx.listener(|this, _, _, cx| this.scan(cx)))))
-                .when(self.repositories.is_empty(), |body| body.child("Connect a local Git working tree to scan for matching commits.")))
-            .children(self.repositories.iter().map(|repo| {
-                card(cx).child(title(format!("{} · {}", repo.name, self.project_name(repo.project))))
-                    .child(repo.path.clone()).child(format!("Authors · {}", repo.authors))
+                .when(self.repositories.is_empty(), |body| body.child("Connect a local Git repository to a project to scan for commits.")))
+            .children(self.projects.iter().map(|project| {
+                let project_id = project.id;
+                let repos: Vec<_> = self.repositories.iter().filter(|repo| repo.project == project_id).collect();
+                panel(cx)
+                    .child(panel_header(project.name.clone(), cx)
+                        .when(repos.is_empty(), |header| header.child(
+                            command_button(("connect-repo", project_id)).label("Connect repository…").icon(IconName::GitBranch)
+                                .on_click(cx.listener(move |this, _, window, cx| this.add_repository(project_id, window, cx))),
+                        )))
+                    .child(panel_body()
+                        .when(repos.is_empty(), |body| body.child(muted("No repositories connected.", cx)))
+                        .children(repos.into_iter().map(|repo| {
+                            let change_project = repo.clone();
+                            let disconnect = repo.clone();
+                            h_flex().gap_3().justify_between()
+                                .child(v_flex().gap_1().flex_1().min_w_0()
+                                    .child(div().truncate().child(repo.path.clone()))
+                                    .child(muted(format!("Authors · {}", repo.authors), cx)))
+                                .child(h_flex().gap_2().flex_shrink_0()
+                                    .when(self.projects.len() > 1, |actions| actions.child(
+                                        command_button(SharedString::from(format!("change-repository-project:{}", repo.path)))
+                                            .label("Change project…")
+                                            .on_click(cx.listener(move |this, _, window, cx| this.change_repository_project(&change_project, window, cx))),
+                                    ))
+                                    .child(command_button(SharedString::from(format!("disconnect-repository:{}", repo.path)))
+                                        .label("Disconnect…")
+                                        .on_click(cx.listener(move |this, _, window, cx| this.confirm_disconnect_repository(&disconnect, window, cx)))))
+                        })))
             }))
     }
 
-    fn add_repository(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let name = input("", window, cx);
-        let path = input("", window, cx);
-        let authors = input("vh37104", window, cx);
-        let projects = self.projects.clone();
-        let project = choice(project_choices(&projects, None), window, cx);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
-            let (name, path, authors, project, view) = (name.clone(), path.clone(), authors.clone(), project.clone(), view.clone());
-            let projects = projects.clone();
+            let (name, view) = (name.clone(), view.clone());
+            dialog.title("Add project").width(px(360.))
+                .child(entry_field("Project name", &name))
+                .footer(confirm_footer("Create project"))
+                .on_ok(move |_, window, cx| view.update(cx, |this, cx| {
+                    let result = (|| {
+                        ensure!(!this.editor.dirty(cx), "Save or revert the open timesheet entry before adding a project.");
+                        let projects = this.store.save_settings(&this.profile, &[(None, value(&name, cx))])?;
+                        this.refresh_projects(projects, window, cx);
+                        Ok(())
+                    })();
+                    dialog_result(this, result, "Project created.", window, cx)
+                }).unwrap_or(false))
+        });
+    }
+
+    fn add_repository(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let path = input("", window, cx);
+        let authors = input("", window, cx);
+        let project_name = self.project_name(project).to_owned();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (path, authors, view) = (path.clone(), authors.clone(), view.clone());
+            let browse_path = path.clone();
             dialog.title("Connect repository")
                 .child(v_flex().gap_3()
-                    .child(entry_field("Display name", &name))
-                    .child(entry_field("Working tree path", &path))
-                    .child(field("Project", select(&project)))
+                    .child(field("Project", div().child(project_name.clone())))
+                    .child(field("Working tree path", h_flex().gap_2()
+                        .child(div().flex_1().min_w_0().child(control_input(&path).aria_label("Working tree path")))
+                        .child(command_button("browse-repository").label("Browse…").icon(IconName::Folder)
+                            .on_click(move |_, window, cx| browse_repository(&browse_path, window, cx)))))
                     .child(entry_field("Author names or emails, comma separated", &authors)))
                 .footer(confirm_footer("Connect"))
                 .on_ok(move |_, window, cx| {
-                    let Some(selected) = projects.get(selected_index(&project, cx)) else {
-                        window.push_notification("Add a project in Settings first.", cx);
-                        return false;
-                    };
-                    let repo = Repository {
-                        name: value(&name, cx), path: value(&path, cx),
-                        project: selected.id, authors: value(&authors, cx),
-                    };
-                    if repo.name.is_empty() || repo.path.is_empty() || !repo.authors.split(',').any(|author| !author.trim().is_empty()) {
-                        window.push_notification("Enter a name, working tree path, and at least one author.", cx);
+                    let path = value(&path, cx);
+                    let authors = value(&authors, cx);
+                    if path.is_empty() || !authors.split(',').any(|author| !author.trim().is_empty()) {
+                        window.push_notification("Enter a working tree path and at least one author.", cx);
                         return false;
                     }
                     let view = view.clone();
                     let work = cx.background_spawn(async move {
-                        evidence::check_repository(&PathBuf::from(&repo.path))?;
-                        Ok::<_, anyhow::Error>(repo)
+                        let name = evidence::repository_name(path.as_ref())?;
+                        Ok::<_, anyhow::Error>(Repository { name, path, project, authors })
                     });
                     let _ = view.update(cx, |this, cx| this.report(Ok(()), "Checking repository…", cx));
                     cx.spawn(async move |cx| {
                         let result = work.await;
                         let _ = view.update(cx, |this, cx| {
-                            let result = result.and_then(|repo| this.store.save_repository(&repo)).and_then(|()| this.reload(cx));
+                            let result = result.and_then(|repo| this.store.add_repository(&repo)).and_then(|()| this.reload(cx));
                             this.report(result, "Repository connected.", cx);
                         });
                     }).detach();
                     true
                 })
+        });
+    }
+
+    fn change_repository_project(&mut self, repo: &Repository, window: &mut Window, cx: &mut Context<Self>) {
+        let targets: Vec<_> = self.projects.iter().filter(|project| project.id != repo.project).cloned().collect();
+        if targets.is_empty() {
+            window.push_notification("Create a destination project first.", cx);
+            return;
+        }
+        let selection = choice(project_choices(&targets, None), window, cx);
+        let repo = repo.clone();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let (selection, repo, targets, view) = (selection.clone(), repo.clone(), targets.clone(), view.clone());
+            dialog.title("Change repository project").width(px(380.))
+                .child(muted(repo.name.clone(), cx))
+                .child(field("Destination project", select(&selection).accessibility_label("Destination project")))
+                .footer(confirm_footer("Change project"))
+                .on_ok(move |_, window, cx| view.update(cx, |this, cx| {
+                    let result = targets.get(selected_index(&selection, cx))
+                        .context("Select a destination project.")
+                        .and_then(|target| this.store.move_repository(&repo, target.id))
+                        .and_then(|()| this.reload(cx));
+                    dialog_result(this, result, "Repository project changed.", window, cx)
+                }).unwrap_or(false))
+        });
+    }
+
+    fn confirm_disconnect_repository(&mut self, repo: &Repository, window: &mut Window, cx: &mut Context<Self>) {
+        let repo = repo.clone();
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (repo, view) = (repo.clone(), view.clone());
+            dialog.title(format!("Disconnect {}?", repo.name)).width(px(420.))
+                .child("Worklog will stop scanning this repository. Your local files and existing drafts stay available.")
+                .footer(DialogFooter::new().gap_2()
+                    .child(DialogClose::new().child(command_button("cancel-disconnect").label("Cancel")))
+                    .child(DialogAction::new().child(command_button("confirm-disconnect").danger().label("Disconnect"))))
+                .on_ok(move |_, window, cx| view.update(cx, |this, cx| {
+                    let result = this.store.disconnect_repository(&repo).and_then(|()| this.reload(cx));
+                    dialog_result(this, result, "Repository disconnected.", window, cx)
+                }).unwrap_or(false))
         });
     }
 
@@ -150,8 +231,8 @@ impl Desktop {
             .when(self.drafts.is_empty(), |body| body
                 .child(title("No pending drafts"))
                 .child(muted("Scan a connected repository for the selected timesheet day.", cx))
-                .child(h_flex().gap_2().child(command_button("drafts-repos").label("Open repositories")
-                    .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Repositories, cx))))))
+                .child(h_flex().gap_2().child(command_button("drafts-projects").label("Open projects")
+                    .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Projects, cx))))))
             .children(self.drafts.iter().map(|saved| {
                 let draft = &saved.draft;
                 let selected = saved.clone();
@@ -518,6 +599,28 @@ impl Desktop {
 }
 
 fn value(input: &Entity<InputState>, cx: &App) -> String { input.read(cx).value().trim().to_owned() }
+
+fn browse_repository(path: &Entity<InputState>, window: &mut Window, cx: &mut App) {
+    let result = cx.prompt_for_paths(PathPromptOptions {
+        files: false, directories: true, multiple: false,
+        prompt: Some("Select a Git working tree".into()),
+    });
+    let path = path.downgrade();
+    window.spawn(cx, async move |cx| {
+        let result = result.await.context("The folder picker closed unexpectedly.").and_then(|result| result);
+        let _ = cx.update(|window, cx| match result {
+            Ok(Some(paths)) => {
+                if let Some(selected) = paths.first() {
+                    let _ = path.update(cx, |state, cx| {
+                        state.set_value(selected.to_string_lossy().into_owned(), window, cx);
+                    });
+                }
+            }
+            Ok(None) => {}
+            Err(error) => window.push_notification(format!("{error:#}"), cx),
+        });
+    }).detach();
+}
 
 fn dialog_result(view: &mut Desktop, result: Result<()>, message: &str, window: &mut Window, cx: &mut Context<Desktop>) -> bool {
     if let Err(error) = &result { window.push_notification(format!("{error:#}"), cx); }

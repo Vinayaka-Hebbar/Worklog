@@ -3,7 +3,10 @@ use chrono::Timelike as _;
 use gpui_kit::component::{WindowExt as _, scroll::ScrollableElement};
 
 use super::*;
-use crate::timesheet::{Allocation, hours, month_totals, parse_time, signed_hours, time_text};
+use crate::timesheet::{
+    Allocation, TrackedTime, hours, month_totals, parse_time, reporting_day_bounds, signed_hours,
+    time_text,
+};
 
 const GRID_HEADER_HEIGHT: Pixels = px(26.);
 const GRID_SCROLLBAR_WIDTH: Pixels = px(12.);
@@ -43,6 +46,7 @@ pub(super) struct Editor {
     project: Choice,
     _project_subscription: Subscription,
     baseline: Vec<SharedString>,
+    tracked_timing: bool,
 }
 
 struct AllocationFields {
@@ -81,7 +85,7 @@ impl Editor {
                 others: textarea(&allocation.others, window, cx),
             }
         }).collect();
-        let mut editor = Self { timing, projects, project, _project_subscription: project_subscription, baseline: vec![] };
+        let mut editor = Self { timing, projects, project, _project_subscription: project_subscription, baseline: vec![], tracked_timing: false };
         editor.baseline = editor.values(cx);
         editor
     }
@@ -95,13 +99,13 @@ impl Editor {
             ])).collect()
     }
 
-    pub(super) fn dirty(&self, cx: &App) -> bool { self.values(cx) != self.baseline }
+    pub(super) fn dirty(&self, cx: &App) -> bool { self.tracked_timing || self.values(cx) != self.baseline }
 
     fn read(&self, existing: &Entry, cx: &App) -> Result<Entry> {
         let mut entry = existing.clone();
         entry.login = parse_time(self.timing[0].read(cx).value().as_ref())?;
         entry.logout = parse_time(self.timing[1].read(cx).value().as_ref())?;
-        if entry.logout != existing.logout { entry.estimated_logout = false; }
+        if self.tracked_timing || entry.logout != existing.logout { entry.estimated_logout = false; }
         entry.breaks = integer(&self.timing[2], "Break", cx)?;
         entry.additions = integer(&self.timing[3], "Additional", cx)?;
         for fields in &self.projects {
@@ -182,9 +186,66 @@ impl Desktop {
             self.store.save_entry(self.selected, &entry)?;
             self.days = self.store.month(self.month)?;
             self.editor.baseline = self.editor.values(cx);
+            self.editor.tracked_timing = false;
             Ok(())
         });
         self.report(result, format!("Saved {}.", self.selected.format("%d %B")), cx);
+    }
+
+    fn review_tracked_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let date = self.selected;
+        let timezone = self.profile.timezone;
+        let tracked = reporting_day_bounds(date, timezone).and_then(|bounds| {
+            let sessions = self.store.closed_punches_between(bounds.0, bounds.1)?;
+            TrackedTime::for_day(bounds, timezone, sessions)
+                .context("No completed punch sessions total a full minute on this day.")
+        });
+        let tracked = match tracked {
+            Ok(tracked) => tracked,
+            Err(error) => {
+                self.report(Err(error), "", cx);
+                return;
+            }
+        };
+        let fields = self.editor.timing.clone();
+        let before = fields.each_ref().map(|field| field.read(cx).value());
+        let after = [
+            time_text(Some(tracked.login)), time_text(Some(tracked.logout)),
+            tracked.breaks.to_string(), tracked.additions.to_string(),
+        ];
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, cx| {
+            let labels = ["Login", "Logout", "Break (min)", "Additional (min)"];
+            let cells = labels.into_iter().zip(before.iter().zip(&after)).map(|(label, (old, new))| {
+                h_flex().gap_2().child(div().flex_1().child(label))
+                    .child(div().w_20().child(if old.is_empty() { "—".into() } else { old.clone() }))
+                    .child(div().w_20().font_semibold().child(new.clone()))
+            });
+            let (fields, after, view) = (fields.clone(), after.clone(), view.clone());
+            dialog.title(format!("Tracked time · {}", date.format("%d %B"))).width(px(440.))
+                .child(v_flex().gap_3()
+                    .child(format!("{} min tracked across {} completed sessions", tracked.minutes, tracked.sessions))
+                    .child(v_flex().gap_2()
+                        .child(h_flex().gap_2().text_xs().text_color(cx.theme().muted_foreground)
+                            .child(div().flex_1().child("Field"))
+                            .child(div().w_20().child("Current"))
+                            .child(div().w_20().child("From punches")))
+                        .children(cells))
+                    .child(div().text_sm().child("Use these values to replace the timing fields. Save the entry to report the time.")))
+                .footer(super::modules::confirm_footer("Use tracked time"))
+                .on_ok(move |_, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.selected != date || this.selected_entry().leave.is_some() {
+                            return false;
+                        }
+                        for (field, value) in fields.iter().zip(&after) {
+                            field.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                        }
+                        this.editor.tracked_timing = true;
+                        this.report(Ok(()), "Tracked time filled. Save the entry to report it.", cx)
+                    }).unwrap_or(false)
+                })
+        });
     }
 
     fn visible_days(&self, cx: &App) -> impl Iterator<Item = &(NaiveDate, Entry)> {
@@ -323,7 +384,7 @@ impl Desktop {
                     .map(|project| project.name.as_str()).collect::<Vec<_>>().join(", ")
                 } else { String::new() };
                 vec![
-                    date.format("%a %d").to_string(), projects,
+                    date.format("%d %a").to_string(), projects,
                     time_text(entry.login.filter(|_| show_times)), time_text(entry.logout.filter(|_| show_times)),
                     hours(totals.actual), hours(totals.target), signed_hours(totals.allocation_variance()),
                 ]
@@ -416,7 +477,7 @@ impl Desktop {
             return div().child(format!("Leave · {}", leave.code())).into_any_element();
         }
         let inputs = &self.editor.timing;
-        let totals = entry.totals(self.selected);
+        let totals = self.editor.read(&entry, cx).unwrap_or_else(|_| entry.clone()).totals(self.selected);
         let fields = self.editor.projects.get(selected_index(&self.editor.project, cx));
         v_flex().gap_2()
             .when_some(self.day_review(self.selected, &entry), |body, review| {
@@ -431,6 +492,8 @@ impl Desktop {
             .child(h_flex().gap_2()
                 .child(div().flex_1().min_w_0().child(entry_field("Break (min)", &inputs[2])))
                 .child(div().flex_1().min_w_0().child(entry_field("Additional (min)", &inputs[3]))))
+            .child(command_button("review-tracked-time").icon(IconName::Clock).label("Use tracked time…")
+                .on_click(cx.listener(|view, _, window, cx| view.review_tracked_time(window, cx))))
             .child(h_flex().py_2().justify_between().text_xs()
                 .child(div().font_semibold().child(format!("Actual {} h", hours(totals.actual))))
                 .child(div().text_color(cx.theme().muted_foreground).child(format!("Target {} h", hours(totals.target)))))

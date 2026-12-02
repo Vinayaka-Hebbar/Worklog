@@ -243,9 +243,35 @@ impl Store {
         self.objects("SELECT data FROM repositories ORDER BY path")
     }
 
-    pub fn save_repository(&self, repo: &Repository) -> Result<()> {
-        self.0.execute("INSERT INTO repositories(path,data) VALUES (?,?) ON CONFLICT(path) DO UPDATE SET data=excluded.data",
-            params![repo.path, serde_json::to_string(repo)?])?;
+    pub fn add_repository(&self, repo: &Repository) -> Result<()> {
+        let inserted = self.0.execute(
+            "INSERT INTO repositories(path, data)
+             SELECT ?1, ?2 WHERE EXISTS (SELECT 1 FROM projects WHERE id = ?3)
+             ON CONFLICT(path) DO NOTHING",
+            params![repo.path, serde_json::to_string(repo)?, repo.project as i64],
+        )?;
+        ensure!(inserted == 1, "This path is already connected or the project is unavailable.");
+        Ok(())
+    }
+
+    pub fn move_repository(&self, repo: &Repository, destination: usize) -> Result<()> {
+        let updated = self.0.execute(
+            "UPDATE repositories SET data = json_set(data, '$.project', ?1)
+             WHERE path = ?2 AND json_extract(data, '$.project') = ?3
+               AND EXISTS (SELECT 1 FROM projects WHERE id = ?1)",
+            params![destination as i64, repo.path, repo.project as i64],
+        )?;
+        ensure!(updated == 1, "The repository mapping or destination project changed. Reopen Change project.");
+        Ok(())
+    }
+
+    pub fn disconnect_repository(&self, repo: &Repository) -> Result<()> {
+        let deleted = self.0.execute(
+            "DELETE FROM repositories
+             WHERE path = ?1 AND json_extract(data, '$.project') = ?2",
+            params![repo.path, repo.project as i64],
+        )?;
+        ensure!(deleted == 1, "The repository was already disconnected or reassigned.");
         Ok(())
     }
 
@@ -345,6 +371,24 @@ impl Store {
         Ok(())
     }
 
+    pub fn closed_punches_between(
+        &self,
+        start: DateTime<Utc>,
+        end: DateTime<Utc>,
+    ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+        let mut query = self.0.prepare(
+            "SELECT start, end FROM punches
+             WHERE julianday(start) <= julianday(?2) AND julianday(end) >= julianday(?1)",
+        )?;
+        let rows = query.query_map([start.to_rfc3339(), end.to_rfc3339()], |row| {
+            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+        })?;
+        rows.map(|row| {
+            let (start, end) = row?;
+            Ok((start.parse()?, end.parse()?))
+        }).collect()
+    }
+
     pub fn punches(&self) -> Result<Vec<Punch>> {
         let mut query = self.0.prepare("SELECT project,task_title,start,end FROM punches ORDER BY id DESC LIMIT 100")?;
         let rows = query.query_map([], |row| Ok((row.get::<_, u16>(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)))?;
@@ -396,6 +440,33 @@ fn add_draft(db: &Connection, draft: &Draft) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repository_stays_on_its_project_until_explicitly_moved() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let projects = store.save_settings(&Profile::default(), &[(None, "Engineering".into())])?;
+        let project = projects.iter().find(|project| project.name == "Engineering").context("Missing project")?;
+        let common = projects.iter().find(|project| project.name == "Common").context("Missing Common project")?;
+        let mut repository = Repository {
+            name: "Application".into(), path: "application".into(), project: project.id,
+            authors: "Developer".into(),
+        };
+        store.add_repository(&repository)?;
+        repository.project = common.id;
+        assert!(store.add_repository(&repository).is_err());
+        assert_eq!(store.repositories()?[0].project, project.id);
+        repository.project = project.id;
+        store.move_repository(&repository, common.id)?;
+        assert_eq!(store.repositories()?[0].project, common.id);
+        assert!(store.move_repository(&repository, project.id).is_err());
+        assert!(store.disconnect_repository(&repository).is_err());
+        repository.project = common.id;
+        store.disconnect_repository(&repository)?;
+        assert!(store.repositories()?.is_empty());
+        assert_eq!(store.projects()?.len(), projects.len());
+        store.add_repository(&repository)?;
+        Ok(())
+    }
 
     #[test]
     fn existing_profile_follows_system_until_a_theme_is_saved() -> Result<()> {

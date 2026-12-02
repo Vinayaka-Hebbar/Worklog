@@ -141,14 +141,7 @@ impl SettingsWindow {
                 let theme_changed = desktop.profile.theme != profile.theme;
                 desktop.profile = profile.clone();
                 if !projects.is_empty() {
-                    desktop.project_filter.update(cx, |state, cx| {
-                        state.set_items(project_choices(&saved_projects, Some("All projects")), parent, cx);
-                    });
-                    desktop.punch_project.update(cx, |state, cx| {
-                        state.set_items(project_choices(&saved_projects, None), parent, cx);
-                    });
-                    desktop.projects = saved_projects.clone();
-                    desktop.load_editor(parent, cx);
+                    desktop.refresh_projects(saved_projects.clone(), parent, cx);
                 }
                 if theme_changed {
                     appearance::apply(theme, parent, cx);

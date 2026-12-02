@@ -62,14 +62,14 @@ pub fn bind_keys(cx: &mut App) {
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
-enum View { Today, Timesheet, Repositories, Drafts, Punches, History, Todos }
+enum View { Today, Timesheet, Projects, Drafts, Punches, History, Todos }
 
 impl View {
     fn name(self) -> &'static str {
         match self {
             Self::Today => "Today",
             Self::Timesheet => "Timesheet",
-            Self::Repositories => "Repositories",
+            Self::Projects => "Projects",
             Self::Drafts => "AI drafts",
             Self::Punches => "Punch clock",
             Self::History => "History",
@@ -81,7 +81,7 @@ impl View {
         match self {
             Self::Today => IconName::House,
             Self::Timesheet => IconName::Calendar,
-            Self::Repositories => IconName::GitBranch,
+            Self::Projects => IconName::Folder,
             Self::Drafts => IconName::Sparkles,
             Self::Punches => IconName::Clock,
             Self::History => IconName::ChartNoAxesColumn,
@@ -253,7 +253,11 @@ impl Desktop {
                 .ok_or_else(|| anyhow::anyhow!("Add a project in Settings before starting a session."))
                 .and_then(|project| self.store.punch_in(project.id, None))
         }.and_then(|()| self.reload(cx));
-        self.report(result, if active { "Session recorded." } else { "Session started." }, cx);
+        self.report(result, if active {
+            "Session recorded. Use tracked time in Timesheet to report it."
+        } else {
+            "Session started."
+        }, cx);
     }
 
     fn change_month(&mut self, amount: i32, window: &mut Window, cx: &mut Context<Self>) {
@@ -299,7 +303,7 @@ impl Render for Desktop {
         let content = match self.view {
             View::Today => self.today(cx).into_any_element(),
             View::Timesheet => self.timesheet(window, cx).into_any_element(),
-            View::Repositories => self.repositories(cx).into_any_element(),
+            View::Projects => self.projects(cx).into_any_element(),
             View::Drafts => self.drafts(cx).into_any_element(),
             View::Punches => self.punch_log(cx).into_any_element(),
             View::History => self.history(cx).into_any_element(),
@@ -389,6 +393,28 @@ impl Render for Desktop {
 }
 
 impl Desktop {
+    fn refresh_projects(&mut self, projects: Vec<Project>, window: &mut Window, cx: &mut Context<Self>) {
+        let current_filter = selected_index(&self.project_filter, cx).checked_sub(1)
+            .and_then(|index| self.projects.get(index));
+        let current_punch = self.projects.get(selected_index(&self.punch_project, cx));
+        let position = |current: Option<&Project>| {
+            current.and_then(|selected| projects.iter().position(|project| project.id == selected.id))
+        };
+        let filter = position(current_filter).map_or(0, |position| position + 1);
+        let punch = position(current_punch).unwrap_or(0);
+        self.project_filter.update(cx, |state, cx| {
+            state.set_items(project_choices(&projects, Some("All projects")), window, cx);
+            state.set_selected_index(Some(IndexPath { row: filter, ..IndexPath::default() }), window, cx);
+        });
+        self.punch_project.update(cx, |state, cx| {
+            state.set_items(project_choices(&projects, None), window, cx);
+            state.set_selected_index(Some(IndexPath { row: punch, ..IndexPath::default() }), window, cx);
+        });
+        self.projects = projects;
+        self.load_editor(window, cx);
+        cx.notify();
+    }
+
     fn sidebar_width(&self) -> Pixels {
         if self.profile.sidebar_collapsed {
             px(53.)
@@ -415,14 +441,7 @@ impl Desktop {
             .child(v_flex().id("workspace-navigation").flex_1().min_h_0().gap_2().px_2().py_2().overflow_y_scrollbar()
                 .child(self.sidebar_group(&[View::Today, View::Timesheet, View::Punches, View::Todos], cx))
                 .child(div().mx_1().h(px(1.)).bg(rule))
-                .child(self.sidebar_group(&[View::Repositories, View::Drafts, View::History], cx))
-                .when(!self.profile.sidebar_collapsed && self.projects.len() > 1, |sidebar| sidebar.child(
-                    v_flex().gap_1().px_2().text_xs().text_color(cx.theme().muted_foreground)
-                        .child(div().font_semibold().child("Projects"))
-                        .children(self.projects.iter().map(|project| h_flex().gap_2().py_1().min_w_0()
-                            .child(Icon::new(IconName::Folder).xsmall())
-                            .child(div().truncate().child(project.name.clone()))))
-                )))
+                .child(self.sidebar_group(&[View::Projects, View::Drafts, View::History], cx)))
             .child(v_flex().px_2().py_2().flex_shrink_0().border_t_1().border_color(rule)
                 .child(self.settings_trigger(cx)))
     }

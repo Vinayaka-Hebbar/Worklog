@@ -33,7 +33,15 @@ fn git(path: &Path, args: &[&str]) -> Result<Output> {
     Ok(output)
 }
 
-pub fn check_repository(path: &Path) -> Result<()> {
+pub fn repository_name(path: &Path) -> Result<String> {
+    let output = git(path, &["rev-parse", "--show-toplevel"])?;
+    let root = String::from_utf8(output.stdout).context("Git returned an unreadable working tree path.")?;
+    let root = Path::new(root.trim_end_matches(['\r', '\n']));
+    ensure!(root.is_absolute(), "Git did not return an absolute working tree path.");
+    Ok(root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned())
+}
+
+fn check_repository(path: &Path) -> Result<()> {
     let output = git(path, &["rev-parse", "--is-inside-work-tree"])?;
     ensure!(output.stdout.trim_ascii() == b"true", "Choose a repository working tree.");
     Ok(())
