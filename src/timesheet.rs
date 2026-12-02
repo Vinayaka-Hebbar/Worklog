@@ -48,6 +48,21 @@ impl WorkCalendar {
     }
 }
 
+pub fn read_holiday_dates(reader: impl std::io::Read, year: i32) -> Result<BTreeSet<NaiveDate>> {
+    let mut csv = csv::ReaderBuilder::new().trim(csv::Trim::All).from_reader(reader);
+    let column = csv.headers()?.iter().position(|header| header.eq_ignore_ascii_case("Date"))
+        .context("The holiday CSV needs a Date column.")?;
+    let mut dates = BTreeSet::new();
+    for (index, row) in csv.records().enumerate() {
+        let row = row?;
+        let date = NaiveDate::parse_from_str(&row[column], "%Y-%m-%d")
+            .with_context(|| format!("Row {} has an invalid holiday date. Use YYYY-MM-DD.", index + 2))?;
+        if date.year() == year { dates.insert(date); }
+    }
+    ensure!(!dates.is_empty(), "The file has no holiday dates for {year}.");
+    Ok(dates)
+}
+
 #[derive(Clone, Debug)]
 pub struct Project {
     pub id: usize,
@@ -310,6 +325,15 @@ pub fn tracked_project_minutes(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn holiday_import_keeps_only_the_selected_year_and_deduplicates_dates() -> Result<()> {
+        let csv = b"Date,Name\n2026-10-02,Holiday\n2027-10-02,Holiday\n2026-10-02,Duplicate\n";
+        let date = NaiveDate::from_ymd_opt(2026, 10, 2).context("Invalid test date")?;
+        assert_eq!(read_holiday_dates(csv.as_slice(), 2026)?, BTreeSet::from([date]));
+        assert!(read_holiday_dates(csv.as_slice(), 2028).is_err());
+        Ok(())
+    }
 
     #[test]
     fn october_eighth_reconciles_actual_target_and_launcher() -> Result<()> {

@@ -17,22 +17,13 @@ use crate::evidence::{ChangeCategory, HistoryCommit};
 pub struct Provider {
     endpoint: String,
     model: String,
+    #[serde(default)]
+    profile_id: Option<u64>,
 }
 
 impl Provider {
     pub fn new(base_url: &str, model: &str) -> Result<Self> {
-        let mut endpoint = Url::parse(base_url.trim()).context("Enter a valid provider URL.")?;
-        ensure!(
-            endpoint.scheme() == "https" || (endpoint.scheme() == "http" && is_loopback(&endpoint)),
-            "Use HTTPS for a remote provider or HTTP on loopback."
-        );
-        ensure!(
-            endpoint.username().is_empty()
-                && endpoint.password().is_none()
-                && endpoint.query().is_none()
-                && endpoint.fragment().is_none(),
-            "Enter a provider URL without credentials, a query, or a fragment."
-        );
+        let mut endpoint = crate::provider_profiles::validate_url(base_url)?;
         let path = endpoint.path().trim_end_matches('/');
         if !path.ends_with("/chat/completions") {
             endpoint.set_path(&format!("{path}/chat/completions"));
@@ -49,6 +40,7 @@ impl Provider {
         Ok(Self {
             endpoint: endpoint.into(),
             model: model.to_owned(),
+            profile_id: None,
         })
     }
 
@@ -59,9 +51,26 @@ impl Provider {
         &self.model
     }
 
+    pub fn scoped_to(mut self, profile_id: u64, previous: Option<&Self>) -> Self {
+        if let Some(previous) = previous.filter(|previous| previous.endpoint == self.endpoint) {
+            self.profile_id = previous.profile_id;
+        } else {
+            self.profile_id = Some(profile_id);
+        }
+        self
+    }
+
     fn credential(&self) -> Result<keyring::Entry> {
-        keyring::Entry::new("Worklog AI month fill", &self.endpoint)
+        let account = self.profile_id.map_or_else(
+            || self.endpoint.clone(),
+            |id| format!("{id}:{}", self.endpoint),
+        );
+        keyring::Entry::new("Worklog AI month fill", &account)
             .context("Could not access the operating system credential store.")
+    }
+
+    pub fn remove_key(&self) -> Result<()> {
+        crate::provider_profiles::delete_secret(&self.credential()?)
     }
 
     pub fn save_key(&self, key: &str) -> Result<()> {
@@ -90,7 +99,7 @@ impl Provider {
     }
 }
 
-fn is_loopback(url: &Url) -> bool {
+pub(crate) fn is_loopback(url: &Url) -> bool {
     url.host_str().is_some_and(|host| {
         host == "localhost"
             || host
@@ -269,7 +278,7 @@ impl MonthRequest {
             .post(endpoint)
             .header(reqwest::header::CONTENT_TYPE, "application/json")
             .body(self.body.clone());
-        if let Some(key) = provider.key()? {
+        if let Some(key) = self.provider.key()? {
             request = request.bearer_auth(key);
         }
         let response = request.send().map_err(|error| {
@@ -415,14 +424,24 @@ mod tests {
 
     #[test]
     fn git_worktree_canaries_never_reach_the_month_request() -> Result<()> {
-        use std::{fs, path::Path, process::{Command, Output}};
+        use std::{
+            fs,
+            path::Path,
+            process::{Command, Output},
+        };
 
-        let repo = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR"))?;
+        let test_outputs = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&test_outputs)?;
+        let repo = tempfile::tempdir_in(test_outputs)?;
         let path = repo.path();
         let git = |current: &Path, args: &[&str]| -> Result<Output> {
             let result = Command::new("git")
                 .current_dir(current)
-                .arg("-c").arg(format!("safe.directory={}", path.to_string_lossy().replace('\\', "/")))
+                .arg("-c")
+                .arg(format!(
+                    "safe.directory={}",
+                    path.to_string_lossy().replace('\\', "/")
+                ))
                 .arg("-c")
                 .arg(format!(
                     "core.hooksPath={}",
@@ -453,14 +472,17 @@ mod tests {
             "const PRIVATE_SOURCE_CANARY: &str = \"private\";",
         )?;
         git(path, &["add", "--", "PRIVATE_FILE_NAME.rs"])?;
-        git(path, &[
-            "commit",
-            "--quiet",
-            "-m",
-            "fix: PRIVATE_SUBJECT_CANARY",
-            "-m",
-            "PRIVATE_COMMIT_BODY_CANARY",
-        ])?;
+        git(
+            path,
+            &[
+                "commit",
+                "--quiet",
+                "-m",
+                "fix: PRIVATE_SUBJECT_CANARY",
+                "-m",
+                "PRIVATE_COMMIT_BODY_CANARY",
+            ],
+        )?;
         fs::write(
             path.join("PRIVATE_FILE_NAME.rs"),
             "PRIVATE_UNCOMMITTED_CANARY",
@@ -473,7 +495,10 @@ mod tests {
         };
         let month = NaiveDate::from_ymd_opt(2026, 12, 1).context("Test month")?;
         let history = crate::evidence::month_history_with(
-            &[repository], month, chrono_tz::Asia::Kolkata, git,
+            &[repository],
+            month,
+            chrono_tz::Asia::Kolkata,
+            git,
         )?;
         assert_eq!(history.len(), 1);
         assert_eq!(
@@ -496,6 +521,20 @@ mod tests {
         assert_eq!(
             Provider::new("http://[::1]:8080/v1/", "test-model")?.endpoint(),
             "http://[::1]:8080/v1/chat/completions"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn ai_credentials_are_scoped_per_profile_and_preserve_legacy_slots() -> Result<()> {
+        let old = Provider::new("https://demo.example.invalid/v1", "original")?;
+        let same_url = Provider::new("https://demo.example.invalid/v1", "updated")?;
+        let different_url = Provider::new("https://other.example.invalid/v1", "updated")?;
+        assert_eq!(same_url.clone().scoped_to(1, Some(&old)).profile_id, None);
+        assert_eq!(different_url.scoped_to(1, Some(&old)).profile_id, Some(1));
+        assert_ne!(
+            same_url.clone().scoped_to(2, None),
+            same_url.scoped_to(3, None)
         );
         Ok(())
     }

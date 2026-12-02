@@ -2,6 +2,7 @@ mod ai;
 mod desktop;
 mod evidence;
 mod export;
+mod provider_profiles;
 mod store;
 mod swipes;
 mod timesheet;
@@ -12,9 +13,9 @@ use gpui_kit::{component::TitleBar, *};
 use std::borrow::Cow;
 
 gpui_kit::assets::icon_assets!(ExtraIcons, [
-    Calendar, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight, Clock,
-    Cloud, Download, Folder, GitBranch, House, ListTodo, PanelLeftClose, PanelLeftOpen,
-    Plus, Scan, Settings, Sparkles, TimerOff, TriangleAlert, WindowClose, WindowMaximize, WindowMinimize, WindowRestore,
+    ArrowRightLeft, Calendar, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight, Clock,
+    Cloud, Download, Folder, GitBranch, House, Link2Off, ListTodo, PanelLeftClose, PanelLeftOpen,
+    Pencil, Plus, Scan, Settings, Sparkles, TimerOff, TriangleAlert, WindowClose, WindowMaximize, WindowMinimize, WindowRestore,
 ]);
 
 struct WorklogAssets;
@@ -33,6 +34,26 @@ impl AssetSource for WorklogAssets {
         paths.sort_unstable();
         paths.dedup();
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::WorklogAssets;
+    use anyhow::{Context as _, Result};
+    use gpui_kit::{AssetSource, assets::IconName};
+
+    #[test]
+    fn project_action_icons_are_available_from_the_app_asset_source() -> Result<()> {
+        for icon in [IconName::Pencil, IconName::ArrowRightLeft, IconName::Link2Off] {
+            let path = icon.path();
+            let bytes = WorklogAssets
+                .load(path.as_ref())
+                .with_context(|| format!("Could not load {path}"))?
+                .with_context(|| format!("Missing asset {path}"))?;
+            assert!(bytes.starts_with(b"<svg"), "{path} must contain an SVG");
+        }
+        Ok(())
     }
 }
 

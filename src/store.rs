@@ -7,6 +7,7 @@ use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
 use crate::{ai::Provider, evidence::{Draft, Repository}, swipes::SwipeDay, timesheet::{Entry, Project, WorkCalendar, reporting_day_bounds}};
+use crate::provider_profiles::{Connection as ProviderConnection, ProviderKind, ProviderProfiles};
 
 pub struct Store(Connection);
 
@@ -184,7 +185,7 @@ impl Store {
                 "Enter a project name between 1 and 60 characters.");
             if let Some(id) = id {
                 ensure!(current.iter().any(|project| project.id == *id) && renamed.insert(*id),
-                    "A project changed outside Settings. Reopen Settings and try again.");
+                    "This project changed. Reopen the project editor and try again.");
             }
         }
         let mut available_names: BTreeSet<_> = current.iter()
@@ -356,23 +357,31 @@ impl Store {
     }
 
     pub fn ai_provider(&self) -> Result<Option<Provider>> {
-        let saved: Option<String> = self.0.query_row(
-            "SELECT data FROM settings WHERE key='ai_month_provider'", [], |row| row.get(0),
-        ).optional()?;
-        Ok(saved.map(|data| serde_json::from_str(&data)).transpose()?)
+        let profiles = self.provider_profiles()?;
+        if !profiles.ai_enabled() {
+            return Ok(None);
+        }
+        Ok(profiles.active(ProviderKind::Ai).and_then(|profile| match &profile.connection {
+            ProviderConnection::Ai(provider) => Some(provider.clone()),
+            _ => None,
+        }))
     }
 
-    pub fn save_ai_provider(&self, provider: Option<&Provider>) -> Result<()> {
-        if let Some(provider) = provider {
-            self.0.execute(
-                "INSERT INTO settings(key,data) VALUES ('ai_month_provider',?)
-                 ON CONFLICT(key) DO UPDATE SET data=excluded.data",
-                [serde_json::to_string(provider)?],
-            )?;
-        } else {
-            self.0.execute("DELETE FROM settings WHERE key='ai_month_provider'", [])?;
-        }
-        Ok(())
+    pub fn provider_profiles(&self) -> Result<ProviderProfiles> {
+        read_provider_profiles(&self.0)
+    }
+
+    pub fn update_provider_profiles(&mut self, edit: impl FnOnce(&mut ProviderProfiles) -> Result<()>) -> Result<ProviderProfiles> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let mut profiles = read_provider_profiles(&tx)?;
+        edit(&mut profiles)?;
+        tx.execute(
+            "INSERT INTO settings(key,data) VALUES ('provider_profiles',?)
+             ON CONFLICT(key) DO UPDATE SET data=excluded.data",
+            [serde_json::to_string(&profiles)?],
+        )?;
+        tx.commit()?;
+        Ok(profiles)
     }
 
     pub fn apply_month_fill(
@@ -552,6 +561,19 @@ fn read_profile(db: &Connection) -> Result<Profile> {
     Ok(data.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default())
 }
 
+fn read_provider_profiles(db: &Connection) -> Result<ProviderProfiles> {
+    let saved: Option<String> = db.query_row(
+        "SELECT data FROM settings WHERE key='provider_profiles'", [], |row| row.get(0),
+    ).optional()?;
+    if let Some(saved) = saved {
+        return Ok(serde_json::from_str(&saved)?);
+    }
+    let legacy: Option<String> = db.query_row(
+        "SELECT data FROM settings WHERE key='ai_month_provider'", [], |row| row.get(0),
+    ).optional()?;
+    Ok(ProviderProfiles::from_legacy(legacy.map(|data| serde_json::from_str(&data)).transpose()?))
+}
+
 fn write_todo(db: &Connection, todo: &Todo) -> Result<()> {
     ensure!(db.execute("UPDATE todos SET data=? WHERE id=?", params![serde_json::to_string(todo)?, todo.id])? == 1, "Task was removed.");
     Ok(())
@@ -573,6 +595,40 @@ fn add_draft(db: &Connection, draft: &Draft) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn legacy_ai_selection_and_named_cloud_profiles_are_independent() -> Result<()> {
+        use crate::provider_profiles::CloudKind;
+
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let ai = Provider::new("https://ai.example.invalid/v1", "test-model")?;
+        store.0.execute("INSERT INTO settings(key,data) VALUES ('ai_month_provider',?)",
+            [serde_json::to_string(&ai)?])?;
+        assert_eq!(store.ai_provider()?, Some(ai.clone()));
+
+        store.update_provider_profiles(|profiles| {
+            profiles.save(None, "Company", ProviderConnection::cloud(CloudKind::Supabase, "https://cloud.example.invalid")?, "")?;
+            profiles.save(None, "Custom", ProviderConnection::cloud(CloudKind::CustomHttp, "https://sync.example.invalid")?, "")?;
+            let id = profiles.list(ProviderKind::Cloud).find(|profile| profile.name == "Custom").map(|profile| profile.id);
+            profiles.select(ProviderKind::Cloud, id)
+        })?;
+        assert_eq!(store.ai_provider()?, Some(ai.clone()));
+        store.update_provider_profiles(|profiles| profiles.set_ai_enabled(false))?;
+
+        let profiles = store.provider_profiles()?;
+        assert!(store.ai_provider()?.is_none());
+        let selected_ai = profiles.active(ProviderKind::Ai).map(|profile| profile.id);
+        assert!(selected_ai.is_some());
+        assert_eq!(profiles.list(ProviderKind::Ai).count(), 1);
+        assert_eq!(profiles.list(ProviderKind::Cloud).count(), 2);
+        assert_eq!(profiles.active(ProviderKind::Cloud).map(|profile| profile.name.as_str()), Some("Custom"));
+        store.update_provider_profiles(|profiles| profiles.set_ai_enabled(true))?;
+        assert_eq!(store.ai_provider()?, Some(ai));
+        store.update_provider_profiles(|profiles| profiles.select(ProviderKind::Ai, None))?;
+        store.update_provider_profiles(|profiles| profiles.select(ProviderKind::Ai, selected_ai))?;
+        assert!(store.ai_provider()?.is_none());
+        Ok(())
+    }
 
     #[test]
     fn month_fill_rolls_back_when_a_reviewed_day_has_changed() -> Result<()> {

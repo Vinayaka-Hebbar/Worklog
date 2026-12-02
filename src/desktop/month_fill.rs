@@ -4,7 +4,7 @@ use std::{
 };
 
 use anyhow::{Context as _, Result, ensure};
-use gpui_kit::component::{WindowExt as _, checkbox::Checkbox, input::InputContentType};
+use gpui_kit::component::{WindowExt as _, checkbox::Checkbox};
 
 use super::*;
 use crate::{
@@ -55,7 +55,7 @@ impl Desktop {
         let provider = match self.store.ai_provider() {
             Ok(Some(provider)) => provider,
             Ok(None) => {
-                window.push_notification("Set up a provider in Settings → Integrations first.", cx);
+                window.push_notification("Select a provider and enable AI in Settings → Integrations.", cx);
                 return;
             }
             Err(error) => {
@@ -126,71 +126,26 @@ impl Desktop {
     }
 }
 
-pub(super) fn configure_provider(desktop: WeakEntity<Desktop>, window: &mut Window, cx: &mut App) {
-    let current = match desktop
-        .update(cx, |view, _| view.store.ai_provider())
-        .context("Worklog has closed.")
-        .and_then(|result| result)
-    {
-        Ok(current) => current,
-        Err(error) => {
-            window.push_notification(format!("{error:#}"), cx);
-            return;
-        }
-    };
-    let configured = current.is_some();
-    let endpoint = input(
-        current
-            .as_ref()
-            .map_or("https://api.openai.com/v1", Provider::endpoint),
-        window,
-        cx,
-    );
-    let model = input(current.as_ref().map_or("", Provider::model), window, cx);
-    let key = cx.new(|cx| InputState::new(window, cx).masked(true));
-    window.open_dialog(cx, move |dialog, _, _| {
-        let (endpoint, model, key, desktop) = (endpoint.clone(), model.clone(), key.clone(), desktop.clone());
-        let disable = desktop.clone();
-        dialog.title("AI month-fill provider").width(px(480.))
-            .child(v_flex().gap_3()
-                .child(entry_field("OpenAI-compatible URL", &endpoint))
-                .child(entry_field("Model", &model))
-                .child(field("API key", control_input(&key).content_type(InputContentType::Password).aria_label("API key")))
-                .child(div().text_sm().child("Leave the key blank to reuse a stored key or to use an unauthenticated loopback provider."))
-                .when(configured, |body| body.child(command_button("disable-month-provider").ghost().label("Turn off AI")
-                    .on_click(move |_, window, cx| {
-                        match disable.update(cx, |view, _| view.store.save_ai_provider(None))
-                            .context("Worklog has closed.").and_then(|result| result) {
-                            Ok(()) => window.close_dialog(cx),
-                            Err(error) => window.push_notification(format!("{error:#}"), cx),
-                        }
-                    }))))
-            .footer(super::modules::confirm_footer("Save provider"))
-            .on_ok(move |_, window, cx| {
-                let result: Result<()> = (|| {
-                    let provider = Provider::new(&endpoint.read(cx).value(), &model.read(cx).value())?;
-                    let secret = key.read(cx).text().to_string();
-                    provider.save_key(&secret)?;
-                    desktop.update(cx, |view, _| view.store.save_ai_provider(Some(&provider)))
-                        .context("Worklog has closed.")??;
-                    Ok(())
-                })();
-                match result {
-                    Ok(()) => true,
-                    Err(error) => {
-                        window.push_notification(format!("{error:#}"), cx);
-                        false
-                    }
-                }
-            })
-    });
-}
-
 impl MonthFill {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Stage::Preview(request) = &self.stage else {
             return;
         };
+        let active = self.desktop.update(cx, |desktop, _| desktop.store.ai_provider())
+            .context("Worklog has closed.").and_then(|result| result);
+        match active {
+            Ok(Some(provider)) if provider == self.provider => {}
+            Ok(_) => {
+                self.error = Some("The active AI provider changed. Reopen month fill to preview the new request.".into());
+                cx.notify();
+                return;
+            }
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+                cx.notify();
+                return;
+            }
+        }
         let request = request.clone();
         self.stage = Stage::Sending;
         self.error = None;

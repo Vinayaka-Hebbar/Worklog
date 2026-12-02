@@ -2,6 +2,7 @@ mod appearance;
 mod editor;
 mod export_dialog;
 mod month_fill;
+mod providers;
 mod modules;
 mod settings;
 
@@ -96,18 +97,16 @@ impl View {
 enum SettingsTab {
     General,
     Calendar,
-    Projects,
     Integrations,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 4] = [Self::General, Self::Calendar, Self::Projects, Self::Integrations];
+    const ALL: [Self; 3] = [Self::General, Self::Calendar, Self::Integrations];
 
     fn label(self) -> &'static str {
         match self {
             Self::General => "General",
             Self::Calendar => "Calendar",
-            Self::Projects => "Projects",
             Self::Integrations => "Integrations",
         }
     }
@@ -594,7 +593,7 @@ fn command_button(id: impl Into<ElementId>) -> Button {
         .rounded(CONTROL_RADIUS)
 }
 
-fn toolbar_icon_button(id: &'static str, icon: IconName, label: impl Into<SharedString>) -> Button {
+fn toolbar_icon_button(id: impl Into<ElementId>, icon: IconName, label: impl Into<SharedString>) -> Button {
     let label = label.into();
     command_button(id).w(CONTROL_HEIGHT).px_0().icon(icon)
         .accessibility_label(label.clone()).tooltip(label)

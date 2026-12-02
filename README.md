@@ -23,7 +23,7 @@ Use the sidebar button in the upper-left toolbar to switch between labeled navig
 
 ## Edit, review, and export
 
-1. Open **Projects → Add project…** to add the projects you work on. Project names appear in the timesheet, punches, todos, repository mappings, and export columns.
+1. Open **Projects → Add project…** to add the projects you work on. Use **Rename…** on a project to change its name. Project names appear in the timesheet, punches, todos, repository mappings, and export columns.
 2. In **Timesheet**, select a date. Enter login and logout in 24-hour `HH:MM` format and enter breaks and allocations in whole minutes. Click **Save entry** or press **Ctrl+S** on Windows and Linux or **Cmd+S** on macOS.
 3. In **Projects**, choose **Connect repository…** on the intended project. Browse to a local Git working tree and enter comma-separated author names or emails. Use **Change project…** to reassign a connection or **Disconnect…** to remove it from Worklog. Choose **Scan selected day** to scan the date selected in Timesheet. Worklog converts Git author timestamps to the reporting timezone configured in **Settings**.
 4. In **AI drafts**, review the commit and changed files, edit the proposed activity description, and apply or dismiss it. Applying a draft adds only the project activity description. Existing manual text is preserved.
@@ -37,11 +37,11 @@ To report punch sessions, select the reporting date in **Timesheet** and open **
 
 Use **Punch clock → Edit session…** to correct a completed session. Its correction history shows the previous and updated times. Reapply tracked time to any affected days that were already saved.
 
-Use **Settings → Calendar** to set workdays, office days, public holidays, the daily target, and swipe-import defaults. The current calendar is used when viewing and exporting dates. Use **Record leave…** with a duration in minutes for partial-day leave.
+Use **Settings → Calendar** to set workdays, office days, the daily target, and swipe-import defaults. Under **Public holidays**, choose the year and open **Select holidays…**. Click dates across any months of that year, choose **Done**, then choose **Apply** in Settings. You can also import a CSV with a `Date` column in `YYYY-MM-DD` format. The import uses the selected year. Use **Record leave…** with a duration in minutes for partial-day leave.
 
 ## Fill a month with AI
 
-1. In **Settings → Integrations → Configure…**, enter an OpenAI-compatible base URL and a model with function-call support. Worklog stores the API key in the operating system credential store. Use **Turn off AI** to disable the provider.
+1. In **Settings → Integrations → Add AI provider…**, save a named profile with an OpenAI-compatible base URL and a model with function-call support. Worklog stores the API key in the operating system credential store. Select the profile under **AI provider**, then turn on **Enable AI**. Turning the switch off keeps your provider selection.
 2. In **Timesheet**, open the month and optionally choose a project filter. Click **Fill month with AI…** and review the exact JSON request before choosing **Send request**. The request includes Git-derived dates, change categories, file counts, and temporary IDs. Source files, patches, paths, raw commit messages, and time records stay on the device.
 3. Review and edit the proposed activity descriptions. Worklog uses completed punches locally to propose eligible project minutes. When a day has no timing yet, approving its minutes can also fill the day’s timing from those punches. Check the proposed fields and click **Apply selected changes**. Existing project minutes and descriptions are preserved.
 
@@ -52,6 +52,6 @@ cargo check --locked
 cargo test --locked
 ```
 
-The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Month fill supports one configured OpenAI-compatible provider. Multiple provider profiles, cloud sync, and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native UI verification and macOS and Linux validation are pending.
+The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Integrations can save multiple named AI and cloud profiles with independent selections. Cloud profiles support Supabase and custom HTTP configuration. Sync transport and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native UI verification and macOS and Linux validation are pending.
 
 The [HTML design reference](design/timesheet-design.html) shows the intended desktop layout and interactions.

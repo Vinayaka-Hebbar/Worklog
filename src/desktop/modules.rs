@@ -66,7 +66,7 @@ impl Desktop {
             .child(h_flex().justify_between().gap_2()
                 .child(title("Projects"))
                 .child(command_button("new-project").primary().label("Add project…").icon(IconName::Plus)
-                    .on_click(cx.listener(|this, _, window, cx| this.add_project(window, cx)))))
+                    .on_click(cx.listener(|this, _, window, cx| this.edit_project(None, window, cx)))))
             .child(card(cx)
                 .child(h_flex().justify_between().gap_2()
                     .child(format!("Evidence for {}", self.selected.format("%d %B %Y")))
@@ -79,10 +79,15 @@ impl Desktop {
                 let repos: Vec<_> = self.repositories.iter().filter(|repo| repo.project == project_id).collect();
                 panel(cx)
                     .child(panel_header(project.name.clone(), cx)
-                        .when(repos.is_empty(), |header| header.child(
-                            command_button(("connect-repo", project_id)).label("Connect repository…").icon(IconName::GitBranch)
-                                .on_click(cx.listener(move |this, _, window, cx| this.add_repository(project_id, window, cx))),
-                        )))
+                        .child(h_flex().gap_2().flex_shrink_0()
+                            .child(toolbar_icon_button(("rename-project", project_id), IconName::Pencil, "Rename project…")
+                                .ghost()
+                                .accessibility_label(format!("Rename {}", project.name))
+                                .on_click(cx.listener(move |this, _, window, cx| this.edit_project(Some(project_id), window, cx))))
+                            .when(repos.is_empty(), |actions| actions.child(
+                                command_button(("connect-repo", project_id)).label("Connect repository…").icon(IconName::GitBranch)
+                                    .on_click(cx.listener(move |this, _, window, cx| this.add_repository(project_id, window, cx))),
+                            ))))
                     .child(panel_body()
                         .when(repos.is_empty(), |body| body.child(muted("No repositories connected.", cx)))
                         .children(repos.into_iter().map(|repo| {
@@ -94,33 +99,44 @@ impl Desktop {
                                     .child(muted(format!("Authors · {}", repo.authors), cx)))
                                 .child(h_flex().gap_2().flex_shrink_0()
                                     .when(self.projects.len() > 1, |actions| actions.child(
-                                        command_button(SharedString::from(format!("change-repository-project:{}", repo.path)))
-                                            .label("Change project…")
+                                        toolbar_icon_button(
+                                            SharedString::from(format!("change-repository-project:{}", repo.path)),
+                                            IconName::ArrowRightLeft,
+                                            "Change project…",
+                                        ).ghost()
                                             .on_click(cx.listener(move |this, _, window, cx| this.change_repository_project(&change_project, window, cx))),
                                     ))
-                                    .child(command_button(SharedString::from(format!("disconnect-repository:{}", repo.path)))
-                                        .label("Disconnect…")
+                                    .child(toolbar_icon_button(
+                                        SharedString::from(format!("disconnect-repository:{}", repo.path)),
+                                        IconName::Link2Off,
+                                        "Disconnect repository…",
+                                    ).ghost()
                                         .on_click(cx.listener(move |this, _, window, cx| this.confirm_disconnect_repository(&disconnect, window, cx)))))
                         })))
             }))
     }
 
-    fn add_project(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let name = input("", window, cx);
+    fn edit_project(&mut self, project_id: Option<usize>, window: &mut Window, cx: &mut Context<Self>) {
+        let (title, action, success) = if project_id.is_some() {
+            ("Rename project", "Save name", "Project renamed.")
+        } else {
+            ("Add project", "Create project", "Project created.")
+        };
+        let name = input(project_id.map_or("", |id| self.project_name(id)), window, cx);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
             let (name, view) = (name.clone(), view.clone());
-            dialog.title("Add project").width(px(360.))
+            dialog.title(title).width(px(360.))
                 .child(entry_field("Project name", &name))
-                .footer(confirm_footer("Create project"))
+                .footer(confirm_footer(action))
                 .on_ok(move |_, window, cx| view.update(cx, |this, cx| {
                     let result = (|| {
-                        ensure!(!this.editor.dirty(cx), "Save or revert the open timesheet entry before adding a project.");
-                        let projects = this.store.save_settings(&this.profile, &[(None, value(&name, cx))])?;
+                        ensure!(!this.editor.dirty(cx), "Save or revert the open timesheet entry before changing projects.");
+                        let projects = this.store.save_settings(&this.profile, &[(project_id, value(&name, cx))])?;
                         this.refresh_projects(projects, window, cx);
                         Ok(())
                     })();
-                    dialog_result(this, result, "Project created.", window, cx)
+                    dialog_result(this, result, success, window, cx)
                 }).unwrap_or(false))
         });
     }
