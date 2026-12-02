@@ -15,7 +15,7 @@ use std::borrow::Cow;
 gpui_kit::assets::icon_assets!(ExtraIcons, [
     ArrowRightLeft, Calendar, ChartNoAxesColumn, ChevronDown, ChevronLeft, ChevronRight, Clock,
     Cloud, Download, Folder, GitBranch, House, Link2Off, ListTodo, PanelLeftClose, PanelLeftOpen,
-    Pencil, Plus, Scan, Settings, Sparkles, TimerOff, TriangleAlert, WindowClose, WindowMaximize, WindowMinimize, WindowRestore,
+    Pencil, Plus, RotateCcw, Scan, Settings, Sparkles, TimerOff, TriangleAlert, WindowClose, WindowMaximize, WindowMinimize, WindowRestore,
 ]);
 
 struct WorklogAssets;
@@ -44,8 +44,11 @@ mod tests {
     use gpui_kit::{AssetSource, assets::IconName};
 
     #[test]
-    fn project_action_icons_are_available_from_the_app_asset_source() -> Result<()> {
-        for icon in [IconName::Pencil, IconName::ArrowRightLeft, IconName::Link2Off] {
+    fn task_and_project_action_icons_are_available_from_the_app_asset_source() -> Result<()> {
+        for icon in [
+            IconName::Pencil, IconName::ArrowRightLeft, IconName::Link2Off,
+            IconName::Play, IconName::ChevronRight, IconName::Check, IconName::RotateCcw,
+        ] {
             let path = icon.path();
             let bytes = WorklogAssets
                 .load(path.as_ref())

@@ -425,52 +425,60 @@ impl Desktop {
     }
 
     pub(super) fn todos(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        module("todos")
-            .child(h_flex().justify_between().child(title("Todos"))
-                .child(command_button("add-task").label("Add task…").icon(IconName::Plus)
+        v_flex().flex_1().min_h_0().min_w_0().gap_3().p_4()
+            .child(h_flex().flex_shrink_0().justify_end()
+                .child(command_button("add-task").primary().label("Add task…").icon(IconName::Plus)
                     .on_click(cx.listener(|this, _, window, cx| this.add_todo(window, cx)))))
-            .child(h_flex().items_start().gap_3().children(
-                [("To do", TaskStatus::Todo), ("In progress", TaskStatus::InProgress), ("Done", TaskStatus::Done)]
-                    .into_iter().map(|(label, status)| {
-                        v_flex().flex_1().min_w_0().gap_2().child(title(label))
-                            .children(self.todos.iter().filter(move |task| task.status == status)
-                                .map(|task| self.task_card(task, cx)))
-                    }),
-            ))
+            .child(h_flex().items_stretch().flex_1().min_h_0().gap_3()
+                .child(self.task_lane("todo-lane", "To do", TaskStatus::Todo, cx))
+                .child(self.task_lane("in-progress-lane", "In progress", TaskStatus::InProgress, cx))
+                .child(self.task_lane("done-lane", "Done", TaskStatus::Done, cx)))
+    }
+
+    fn task_lane(&self, id: &'static str, label: &'static str, status: TaskStatus, cx: &mut Context<Self>) -> Div {
+        let tasks: Vec<_> = self.todos.iter().filter(|task| task.status == status).collect();
+        let theme = cx.theme();
+        panel(cx).flex_1().min_w_0().min_h_0().bg(theme.secondary)
+            .child(panel_header(label, cx).flex_shrink_0()
+                .child(status_badge(tasks.len().to_string(), cx)))
+            .child(v_flex().id(id).flex_1().min_h_0().gap_2().p_2().overflow_y_scrollbar()
+                .when(tasks.is_empty(), |body| body.child(muted("No tasks", cx).py_2().text_center()))
+                .children(tasks.into_iter().map(|task| self.task_card(task, cx))))
     }
 
     fn task_card(&self, task: &Todo, cx: &mut Context<Self>) -> Div {
         let id = task.id;
-        let next = match task.status {
-            TaskStatus::Todo => TaskStatus::InProgress,
-            TaskStatus::InProgress => TaskStatus::Done,
-            TaskStatus::Done => TaskStatus::Todo,
+        let (next, next_icon, next_label) = match task.status {
+            TaskStatus::Todo => (TaskStatus::InProgress, IconName::ChevronRight, "Move to In progress"),
+            TaskStatus::InProgress => (TaskStatus::Done, IconName::Check, "Mark done"),
+            TaskStatus::Done => (TaskStatus::Todo, IconName::RotateCcw, "Move back to To do"),
         };
-        let next_label = match next {
-            TaskStatus::InProgress => "Move to In progress",
-            TaskStatus::Done => "Mark done",
-            TaskStatus::Todo => "Move to To do",
-        };
-        card(cx).child(div().font_semibold().child(task.title.clone()))
-            .child(self.project_name(task.project).to_owned())
-            .when_some(task.due, |card, due| card.child(format!("Due {}", due.format("%d %b %Y"))))
-            .when(!task.notes.is_empty(), |card| card.child(task.notes.clone()))
-            .child(v_flex().gap_2()
-                .when(task.status != TaskStatus::Done, |actions| actions.child(
-                    command_button(("track-task", id as usize)).label("Start tracking")
-                        .disabled(self.active_punch().is_some())
+        card(cx).flex_shrink_0().min_w_0().gap_1().p_2()
+            .child(div().text_sm().font_semibold().child(task.title.clone()))
+            .child(muted(self.project_name(task.project).to_owned(), cx))
+            .when(!task.notes.is_empty(), |card| card.child(muted(task.notes.clone(), cx)))
+            .child(h_flex().flex_wrap().gap_x_2().gap_y_1()
+                .when_some(task.due, |row, due| {
+                    row.child(muted(format!("Due {}", due.format("%-d %b %Y")), cx))
+                })
+                .child(h_flex().gap_1().flex_shrink_0().ml_auto()
+                    .when(task.status != TaskStatus::Done, |actions| actions.child(
+                        toolbar_icon_button(("track-task", id as usize), IconName::Play, "Start tracking")
+                            .ghost().accessibility_label(format!("Start tracking {}", task.title))
+                            .disabled(self.active_punch().is_some())
+                            .on_click(cx.listener(move |view, _, _, cx| {
+                                let result = view.store.punch_in(0, Some(id)).and_then(|()| view.reload(cx));
+                                view.report(result, "Task session started.", cx);
+                            }))
+                    ))
+                    .child(toolbar_icon_button(("move-task", id as usize), next_icon, next_label)
+                        .ghost().accessibility_label(format!("{next_label} for {}", task.title))
                         .on_click(cx.listener(move |view, _, _, cx| {
-                            let result = view.store.punch_in(0, Some(id)).and_then(|()| view.reload(cx));
-                            view.report(result, "Task session started.", cx);
-                        }))
-                ))
-                .child(command_button(("move-task", id as usize)).label(next_label)
-                    .on_click(cx.listener(move |view, _, _, cx| {
-                        let result = view.todos.iter().find(|task| task.id == id).cloned().context("Task was removed.")
-                            .and_then(|mut task| { task.status = next; view.store.save_todo(&task) })
-                            .and_then(|()| view.reload(cx));
-                        view.report(result, "Task status updated.", cx);
-                    }))))
+                            let result = view.todos.iter().find(|task| task.id == id).cloned().context("Task was removed.")
+                                .and_then(|mut task| { task.status = next; view.store.save_todo(&task) })
+                                .and_then(|()| view.reload(cx));
+                            view.report(result, "Task status updated.", cx);
+                        })))))
     }
 
     fn add_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -494,7 +502,7 @@ impl Desktop {
                             let due = value(&due, cx);
                             let due = (!due.is_empty()).then(|| NaiveDate::parse_from_str(&due, "%Y-%m-%d")).transpose()
                                 .context("Enter the due date as YYYY-MM-DD.")?;
-                            let project = projects.get(selected_index(&project, cx)).context("Add a project in Settings first.")?;
+                            let project = projects.get(selected_index(&project, cx)).context("Add a project on the Projects page first.")?;
                             this.store.add_todo(Todo { id: 0, title, due, notes: value(&notes, cx),
                                 project: project.id, status: TaskStatus::Todo })?;
                             this.reload(cx)
