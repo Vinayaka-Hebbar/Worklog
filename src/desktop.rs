@@ -1,4 +1,5 @@
 mod appearance;
+mod draft_review;
 mod editor;
 mod export_dialog;
 mod month_fill;
@@ -6,7 +7,7 @@ mod providers;
 mod modules;
 mod settings;
 
-use std::time::Duration;
+use std::{collections::BTreeMap, time::Duration};
 
 use chrono::{DateTime, Datelike, Months, NaiveDate, Utc};
 use gpui_kit::{
@@ -17,6 +18,7 @@ use gpui_kit::{
         input::{Input, InputState, Textarea, TextareaState},
         scroll::ScrollableElement as _,
         select::{Select, SelectEvent, SelectState},
+        tree::TreeState,
         v_flex,
     },
     assets::IconName,
@@ -26,7 +28,7 @@ use gpui_kit::{
 
 use crate::{
     evidence::Repository,
-    store::{Profile, Punch, SavedDraft, Store, ThemePreference, Todo},
+    store::{AppliedDraft, Profile, Punch, SavedDraft, Store, ThemePreference, Todo},
     timesheet::{Entry, Project},
 };
 use editor::Editor;
@@ -131,12 +133,16 @@ pub struct Desktop {
     detail_columns: bool,
     repositories: Vec<Repository>,
     drafts: Vec<SavedDraft>,
+    applied_drafts: Vec<AppliedDraft>,
+    show_applied_drafts: bool,
+    draft_file_trees: BTreeMap<i64, Entity<TreeState>>,
     todos: Vec<Todo>,
     punches: Vec<Punch>,
     punch_project: Choice,
     status: String,
     failed: bool,
     scanning: bool,
+    scan_feedback: Option<(bool, String)>,
     clock: Option<(bool, Task<()>)>,
     caption_font: Option<&'static str>,
     _filters: Vec<Subscription>,
@@ -173,9 +179,10 @@ impl Desktop {
             status_filter,
             project_filter,
             show_inspector: true, detail_columns: false,
-            repositories: vec![], drafts: vec![], todos: vec![], punches: vec![],
+            repositories: vec![], drafts: vec![], applied_drafts: vec![], show_applied_drafts: false,
+            draft_file_trees: BTreeMap::new(), todos: vec![], punches: vec![],
             punch_project,
-            status: String::new(), failed: false, scanning: false, clock: None, _filters: filters,
+            status: String::new(), failed: false, scanning: false, scan_feedback: None, clock: None, _filters: filters,
             caption_font: windows_caption_font(cx),
             _appearance: [system, activation],
         };
@@ -189,6 +196,8 @@ impl Desktop {
         self.days = self.store.month(self.month)?;
         self.repositories = self.store.repositories()?;
         self.drafts = self.store.pending()?;
+        self.applied_drafts = self.store.applied_drafts()?;
+        self.draft_file_trees.retain(|id, _| self.drafts.iter().any(|draft| draft.id == *id));
         self.todos = self.store.todos()?;
         self.punches = self.store.punches()?;
         self.sync_clock(cx);

@@ -91,6 +91,11 @@ pub struct SavedDraft {
     pub draft: Draft,
 }
 
+pub struct AppliedDraft {
+    pub saved: SavedDraft,
+    pub can_undo: bool,
+}
+
 impl Store {
     pub fn open(path: &Path) -> Result<Self> {
         if let Some(parent) = path.parent().filter(|parent| !parent.as_os_str().is_empty()) {
@@ -100,7 +105,7 @@ impl Store {
         db.0.busy_timeout(Duration::from_secs(2))?;
         db.0.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let version: i32 = db.0.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 4, "This database requires a newer release of Worklog.");
+        ensure!(version <= 6, "This database requires a newer release of Worklog.");
         if version == 0 {
             let tx = db.0.unchecked_transaction()?;
             tx.execute_batch("
@@ -168,6 +173,32 @@ impl Store {
                 COMMIT;
             ")?;
         }
+        if version < 5 {
+            db.0.execute_batch("
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS draft_applications (
+                    draft_id INTEGER PRIMARY KEY REFERENCES drafts(id),
+                    before_activity TEXT NOT NULL,
+                    after_activity TEXT NOT NULL
+                );
+                PRAGMA user_version = 5;
+                COMMIT;
+            ")?;
+        }
+        if version < 6 {
+            let tx = db.0.unchecked_transaction()?;
+            let dates: Vec<String> = {
+                let mut query = tx.prepare("SELECT DISTINCT date FROM drafts WHERE state = 'applied'")?;
+                query.query_map([], |row| row.get(0))?.collect::<rusqlite::Result<_>>()?
+            };
+            for date in dates {
+                let saved: Option<String> = tx.query_row("SELECT data FROM entries WHERE date = ?", [&date], |row| row.get(0)).optional()?;
+                let entry = saved.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default();
+                requeue_unallocated_drafts(&tx, &date, &entry)?;
+            }
+            tx.pragma_update(None, "user_version", 6)?;
+            tx.commit()?;
+        }
         Ok(db)
     }
 
@@ -231,8 +262,12 @@ impl Store {
         Ok(data.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default())
     }
 
-    pub fn save_entry(&self, date: NaiveDate, entry: &Entry) -> Result<()> {
-        write_entry(&self.0, date, entry)
+    pub fn save_entry(&mut self, date: NaiveDate, entry: &Entry) -> Result<usize> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        write_entry(&tx, date, entry)?;
+        let requeued = requeue_unallocated_drafts(&tx, &date.to_string(), entry)?;
+        tx.commit()?;
+        Ok(requeued)
     }
 
     pub fn save_leave(&mut self, entries: &[(NaiveDate, Entry)]) -> Result<()> {
@@ -311,13 +346,31 @@ impl Store {
         }).collect()
     }
 
-    pub fn add_drafts(&mut self, drafts: &[Draft]) -> Result<()> {
+    pub fn applied_drafts(&self) -> Result<Vec<AppliedDraft>> {
+        let mut query = self.0.prepare(
+            "SELECT drafts.id, drafts.data, draft_applications.draft_id IS NOT NULL
+             FROM drafts LEFT JOIN draft_applications ON draft_applications.draft_id = drafts.id
+             WHERE drafts.state = 'applied' ORDER BY drafts.date DESC, drafts.id DESC",
+        )?;
+        query.query_map([], |row| Ok((row.get(0)?, row.get::<_, String>(1)?, row.get(2)?)))?.map(|row| {
+            let (id, data, can_undo) = row?;
+            Ok(AppliedDraft { saved: SavedDraft { id, draft: serde_json::from_str(&data)? }, can_undo })
+        }).collect()
+    }
+
+    pub fn add_drafts(&mut self, drafts: &[Draft]) -> Result<usize> {
         let tx = self.0.transaction()?;
+        let mut queued = 0;
         for draft in drafts {
-            add_draft(&tx, draft)?;
+            queued += tx.execute(
+                "INSERT INTO drafts(date,project,identity,data) VALUES (?,?,?,?)
+                 ON CONFLICT(date,project,identity) DO UPDATE SET state = 'pending'
+                 WHERE drafts.state = 'dismissed'",
+                params![draft.work_date.to_string(), draft.project as i64, draft.identity, serde_json::to_string(draft)?],
+            )?;
         }
         tx.commit()?;
-        Ok(())
+        Ok(queued)
     }
 
     pub fn dismiss_draft(&self, id: i64) -> Result<()> {
@@ -336,14 +389,42 @@ impl Store {
         ensure!(!read_profile(&tx)?.calendar.is_full_day_leave(draft.work_date, &entry),
             "Remove leave before applying an activity to this day.");
         let allocation = entry.allocation_mut(draft.project);
+        let before = allocation.activity.clone();
         if allocation.activity.trim().is_empty() {
             allocation.activity = activity.trim().to_owned();
         } else if allocation.activity.trim() != activity.trim() {
             allocation.activity.push('\n');
             allocation.activity.push_str(activity.trim());
         }
+        tx.execute(
+            "INSERT INTO draft_applications(draft_id,before_activity,after_activity) VALUES (?,?,?)",
+            params![id, before, allocation.activity],
+        )?;
         write_entry(&tx, draft.work_date, &entry)?;
         tx.execute("UPDATE drafts SET state='applied' WHERE id=?", [id])?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn undo_draft(&mut self, id: i64) -> Result<()> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let (data, before, after): (String, String, String) = tx.query_row(
+            "SELECT drafts.data, before_activity, after_activity
+             FROM draft_applications JOIN drafts ON drafts.id = draft_id
+             WHERE drafts.id = ? AND drafts.state = 'applied'",
+            [id], |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+        ).context("This draft has no undo record. Open the timesheet entry to edit its activity.")?;
+        let draft: Draft = serde_json::from_str(&data)?;
+        let data: String = tx.query_row(
+            "SELECT data FROM entries WHERE date = ?", [draft.work_date.to_string()], |row| row.get(0),
+        ).context("The timesheet entry changed. Open it to edit the activity.")?;
+        let mut entry: Entry = serde_json::from_str(&data)?;
+        let allocation = entry.allocation_mut(draft.project);
+        ensure!(allocation.activity == after,
+            "The activity changed after this draft was applied. Undo newer drafts first or edit the timesheet entry.");
+        allocation.activity = before.clone();
+        write_entry(&tx, draft.work_date, &entry)?;
+        requeue_draft(&tx, id, Some((&before, &after)))?;
         tx.commit()?;
         Ok(())
     }
@@ -598,15 +679,102 @@ fn write_entry(db: &Connection, date: NaiveDate, entry: &Entry) -> Result<()> {
     Ok(())
 }
 
-fn add_draft(db: &Connection, draft: &Draft) -> Result<()> {
-    db.execute("INSERT INTO drafts(date,project,identity,data) VALUES (?,?,?,?) ON CONFLICT(date,project,identity) DO NOTHING",
-        params![draft.work_date.to_string(), draft.project as i64, draft.identity, serde_json::to_string(draft)?])?;
+fn requeue_unallocated_drafts(db: &Connection, date: &str, entry: &Entry) -> Result<usize> {
+    let mut query = db.prepare(
+        "SELECT drafts.id, drafts.project, before_activity, after_activity
+         FROM drafts LEFT JOIN draft_applications ON draft_applications.draft_id = drafts.id
+         WHERE drafts.date = ? AND drafts.state = 'applied'",
+    )?;
+    let removed = query.query_map([date], |row| {
+        Ok((row.get::<_, i64>(0)?, row.get::<_, i64>(1)?, row.get::<_, Option<String>>(2)?, row.get::<_, Option<String>>(3)?))
+    })?.collect::<rusqlite::Result<Vec<_>>>()?;
+    drop(query);
+    let mut count = 0;
+    for (id, project, before, after) in removed {
+        let project = usize::try_from(project).context("Invalid draft project.")?;
+        if !entry.allocations.get(project).is_some_and(|allocation| allocation.is_filled()) {
+            requeue_draft(db, id, before.as_deref().zip(after.as_deref()))?;
+            count += 1;
+        }
+    }
+    Ok(count)
+}
+
+fn requeue_draft(db: &Connection, id: i64, application: Option<(&str, &str)>) -> Result<()> {
+    let reviewed = application.and_then(|(before, after)| {
+        if before.trim().is_empty() || before == after {
+            Some(after.trim())
+        } else {
+            after.strip_prefix(before)?.strip_prefix('\n').map(str::trim)
+        }
+    }).filter(|activity| !activity.is_empty());
+    if let Some(activity) = reviewed {
+        db.execute("UPDATE drafts SET state = 'pending', data = json_set(data, '$.reviewed_activity', ?) WHERE id = ?",
+            params![activity, id])?;
+    } else {
+        db.execute("UPDATE drafts SET state = 'pending' WHERE id = ?", [id])?;
+    }
+    db.execute("DELETE FROM draft_applications WHERE draft_id = ?", [id])?;
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn removing_an_allocation_requeues_only_its_applied_drafts_and_recovers_older_removals() -> Result<()> {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        fs::create_dir_all(&target)?;
+        let directory = tempfile::tempdir_in(target)?;
+        let path = directory.path().join("worklog.sqlite3");
+        let date = NaiveDate::from_ymd_opt(2026, 12, 1).context("Test date")?;
+        let later = date.succ_opt().context("Test date")?;
+        let draft = |day: NaiveDate, project, identity| serde_json::from_value::<Draft>(serde_json::json!({
+            "project": project, "work_date": day, "commit_date": "2026-12-01T10:00:00+05:30",
+            "repository": "Repository", "author": "Author", "commit": identity, "identity": identity,
+            "files": [], "activity": "Commit subject"
+        }));
+        {
+            let mut store = Store::open(&path)?;
+            let projects = store.save_settings(&Profile::default(), &[(None, "Other project".into())])?;
+            let first = projects.iter().find(|project| project.name == "Common").context("Missing Common project")?.id;
+            let other = projects.iter().find(|project| project.name == "Other project").context("Missing test project")?.id;
+            store.add_drafts(&[
+                draft(date, first, "first")?, draft(date, first, "second")?,
+                draft(date, first, "dismissed")?, draft(date, other, "other-project")?,
+                draft(later, first, "later")?,
+            ])?;
+            for saved in store.pending()? {
+                if saved.draft.identity == "dismissed" {
+                    store.dismiss_draft(saved.id)?;
+                } else {
+                    store.apply_draft(saved.id, &format!("Reviewed {}.", saved.draft.identity))?;
+                }
+            }
+            let mut entry = store.entry(date)?;
+            *entry.allocation_mut(first) = Default::default();
+            assert_eq!(store.save_entry(date, &entry)?, 2);
+            assert_eq!(store.applied_drafts()?.len(), 2);
+            let pending = store.pending()?;
+            assert_eq!(pending.len(), 2);
+            assert_eq!(pending[0].draft.reviewed_activity.as_deref(), Some("Reviewed first."));
+            assert_eq!(pending[1].draft.reviewed_activity.as_deref(), Some("Reviewed second."));
+            store.apply_draft(pending[0].id, pending[0].draft.reviewed_activity.as_deref().context("Missing review text")?)?;
+            assert_eq!(store.entry(date)?.allocations[first].activity, "Reviewed first.");
+            assert_eq!(store.entry(date)?.allocations[other].activity, "Reviewed other-project.");
+
+            // Simulate an older build saving the entry without reopening its draft.
+            write_entry(&store.0, later, &Entry::default())?;
+            store.0.pragma_update(None, "user_version", 5)?;
+        }
+        let store = Store::open(&path)?;
+        let pending = store.pending()?;
+        assert_eq!(pending.len(), 2);
+        assert_eq!(pending[0].draft.identity, "later");
+        assert_eq!(pending[0].draft.reviewed_activity.as_deref(), Some("Reviewed later."));
+        Ok(())
+    }
 
     #[test]
     fn moving_a_tracked_task_back_to_todo_keeps_its_details_and_session() -> Result<()> {

@@ -228,13 +228,17 @@ impl Desktop {
             return;
         }
         let result = self.editor.read(&existing, cx).and_then(|entry| {
-            self.store.save_entry(self.selected, &entry)?;
-            self.days = self.store.month(self.month)?;
+            let requeued = self.store.save_entry(self.selected, &entry)?;
+            self.reload(cx)?;
             self.editor.baseline = self.editor.values(cx);
             self.editor.tracked_timing = false;
-            Ok(())
+            Ok(requeued)
         });
-        self.report(result, format!("Saved {}.", self.selected.format("%d %B")), cx);
+        let mut message = format!("Saved {}.", self.selected.format("%d %B"));
+        if result.as_ref().is_ok_and(|count| *count > 0) {
+            message.push_str(" Removed project drafts returned to review.");
+        }
+        self.report(result.map(|_| ()), message, cx);
     }
 
     fn review_tracked_time(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -689,7 +693,7 @@ impl Desktop {
                     let mut entry = this.selected_entry();
                     entry.leave = None;
                     entry.leave_minutes = None;
-                    let result = this.store.save_entry(this.selected, &entry).and_then(|()| this.reload(cx));
+                    let result = this.store.save_entry(this.selected, &entry).and_then(|_| this.reload(cx));
                     if this.report(result, "Leave removed.", cx) { this.load_editor(window, cx); }
                 }))));
         v_flex().gap_2()

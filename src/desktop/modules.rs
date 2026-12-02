@@ -82,11 +82,14 @@ impl Desktop {
                 .child(command_button("new-project").primary().label("Add project…").icon(IconName::Plus)
                     .on_click(cx.listener(|this, _, window, cx| this.edit_project(None, window, cx)))))
             .child(card(cx)
-                .child(h_flex().justify_between().gap_2()
+                .child(h_flex().justify_between().gap_2().flex_wrap()
                     .child(format!("Evidence for {}", self.selected.format("%d %B %Y")))
-                    .child(command_button("git-scan").label("Scan selected day").icon(IconName::Scan)
-                        .loading(self.scanning).disabled(self.scanning || self.repositories.is_empty())
-                        .on_click(cx.listener(|this, _, _, cx| this.scan(cx)))))
+                    .child(self.scan_actions(cx)))
+                .when_some(self.scan_feedback.as_ref(), |body, feedback| body.child(scan_message(feedback, cx)))
+                .when(!self.drafts.is_empty(), |body| body.child(h_flex().child(
+                    command_button("scan-review").label("Review drafts")
+                        .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Drafts, cx))),
+                )))
                 .when(self.repositories.is_empty(), |body| body.child("Connect a local Git repository to a project to scan for commits.")))
             .children(self.projects.iter().map(|project| {
                 let project_id = project.id;
@@ -239,91 +242,111 @@ impl Desktop {
         });
     }
 
-    fn scan(&mut self, cx: &mut Context<Self>) {
+    fn scan_actions(&self, cx: &mut Context<Self>) -> Div {
+        let disabled = self.scanning || self.repositories.is_empty();
+        h_flex().gap_2().flex_wrap()
+            .child(command_button("git-scan").label("Scan selected day").icon(IconName::Scan)
+                .disabled(disabled)
+                .on_click(cx.listener(|this, _, _, cx| this.scan(false, cx))))
+            .child(command_button("git-scan-month").label(format!("Scan {}", self.month.format("%B")))
+                .accessibility_label(format!("Scan {}", self.month.format("%B %Y")))
+                .disabled(disabled)
+                .on_click(cx.listener(|this, _, _, cx| this.scan(true, cx))))
+    }
+
+    fn scan(&mut self, whole_month: bool, cx: &mut Context<Self>) {
+        if self.scanning || self.repositories.is_empty() {
+            return;
+        }
+        let (dates, period) = if whole_month {
+            let Some(last) = self.month.checked_add_months(Months::new(1)).and_then(|date| date.pred_opt()) else {
+                return;
+            };
+            (self.month..=last, self.month.format("%B %Y").to_string())
+        } else {
+            (self.selected..=self.selected, self.selected.format("%-d %B %Y").to_string())
+        };
         self.scanning = true;
         let repositories = self.repositories.clone();
-        let date = self.selected;
         let timezone = self.profile.timezone;
-        self.report(Ok(()), format!("Scanning Git history for {}…", date.format("%d %B")), cx);
-        let work = cx.background_spawn(async move { evidence::scan(&repositories, date, timezone) });
+        self.scan_feedback = Some((false, format!("Scanning Git history for {period}…")));
+        cx.notify();
+        let work = cx.background_spawn(async move { evidence::scan(&repositories, dates, timezone) });
         cx.spawn(async move |view, cx| {
             let result = work.await;
             let _ = view.update(cx, |this, cx| {
                 this.scanning = false;
-                let count = result.as_ref().map_or(0, Vec::len);
-                let result = result.and_then(|drafts| this.store.add_drafts(&drafts)).and_then(|()| this.reload(cx));
-                this.report(result, format!("Found {count} matching commits for {}.", date.format("%d %B")), cx);
+                let result = result.and_then(|drafts| {
+                    let queued = this.store.add_drafts(&drafts)?;
+                    this.reload(cx)?;
+                    Ok((drafts.len(), queued))
+                });
+                this.scan_feedback = Some(match result {
+                    Ok((0, _)) => (false, format!(
+                        "No commits matched the configured Git authors for {period} in {}.", timezone.name()
+                    )),
+                    Ok((found, 0)) => (false, format!(
+                        "Found {found} matching commits for {period}. Drafts for those commits already exist."
+                    )),
+                    Ok((_, 1)) => (false, format!("Queued 1 draft for {period}.")),
+                    Ok((_, queued)) => (false, format!("Queued {queued} drafts for {period}.")),
+                    Err(error) => (true, format!("Could not scan {period}. {error:#}")),
+                });
+                cx.notify();
             });
         }).detach();
     }
 
     pub(super) fn drafts(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
+        for draft in &self.drafts {
+            groups.entry((std::cmp::Reverse(draft.draft.work_date), draft.draft.project))
+                .or_default().push(draft);
+        }
+        let pending_projects = groups.len();
         let body = panel_body()
+            .when(!self.repositories.is_empty(), |body| body.child(
+                h_flex().justify_between().gap_2().flex_wrap()
+                    .child(muted(format!("Selected day · {}", self.selected.format("%-d %B %Y")), cx))
+                    .child(self.scan_actions(cx)),
+            ))
+            .when_some(self.scan_feedback.as_ref(), |body, feedback| body.child(scan_message(feedback, cx)))
             .when(self.drafts.is_empty(), |body| body
                 .child(title("No pending drafts"))
-                .child(muted("Scan a connected repository for the selected timesheet day.", cx))
-                .child(h_flex().gap_2().child(command_button("drafts-projects").label("Open projects")
-                    .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Projects, cx))))))
-            .children(self.drafts.iter().map(|saved| {
-                let draft = &saved.draft;
-                let selected = saved.clone();
-                let id = saved.id;
-                v_flex().gap_2().p_3().rounded(px(5.)).border_1()
-                    .border_color(cx.theme().table_active).bg(cx.theme().table_hover)
-                    .child(h_flex().justify_between().gap_2()
-                        .child(title(format!("{} · {}", draft.work_date.format("%d %B %Y"), self.project_name(draft.project))))
-                        .child(status_badge("Git evidence", cx)))
-                    .child(draft.activity.clone())
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground).child(format!(
-                        "{} · {} · {}", draft.repository, draft.author, draft.commit
-                    )))
-                    .child(div().text_xs().child(format!("Commit date {} · Work date uses author time", draft.commit_date.format("%d %B %Y %H:%M %:z"))))
-                    .child(div().text_xs().child(draft.files.join(" · ")))
-                    .child(h_flex().gap_2()
-                        .child(command_button(("review-draft", id as usize)).primary().label("Review activity…")
-                            .on_click(cx.listener(move |this, _, window, cx| this.review_draft(&selected, window, cx))))
-                        .child(command_button(("dismiss-draft", id as usize)).label("Dismiss")
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let result = this.store.dismiss_draft(id).and_then(|()| this.reload(cx));
-                                this.report(result, "Draft dismissed.", cx);
-                            }))))
+                .when(self.repositories.is_empty(), |body| body
+                    .child(muted("Connect a local Git repository to scan for drafts.", cx))
+                    .child(h_flex().gap_2().child(command_button("drafts-projects").label("Open projects")
+                        .on_click(cx.listener(|this, _, _, cx| this.select_view(View::Projects, cx)))))))
+            .children(groups.into_iter().map(|((std::cmp::Reverse(date), project), drafts)| {
+                panel(cx)
+                    .child(panel_header(format!("{} · {}", date.format("%d %B %Y"), self.project_name(project)), cx)
+                        .child(status_badge(if drafts.len() == 1 { "1 draft".into() } else { format!("{} drafts", drafts.len()) }, cx)))
+                    .child(panel_body().children(drafts.into_iter().map(|saved| self.pending_draft_card(saved, cx))))
             }));
-        module("drafts").child(panel(cx)
-            .child(panel_header("Draft review", cx).child(status_badge(format!("{} pending", self.drafts.len()), cx)))
-            .child(body))
+        module("drafts")
+            .when(!self.applied_drafts.is_empty(), |page| page.child(self.applied_draft_history(cx)))
+            .child(panel(cx)
+                .child(panel_header("Draft review", cx).child(status_badge(format!("{pending_projects} pending"), cx)))
+                .child(body))
     }
 
-    fn review_draft(&mut self, saved: &SavedDraft, window: &mut Window, cx: &mut Context<Self>) {
-        if !self.can_switch_day(cx) { return; }
-        let activity = textarea(&saved.draft.activity, window, cx);
+    fn pending_draft_card(&self, saved: &SavedDraft, cx: &mut Context<Self>) -> Div {
+        let draft = &saved.draft;
+        let selected = saved.clone();
         let id = saved.id;
-        let date = saved.draft.work_date;
-        let project = self.project_name(saved.draft.project).to_owned();
-        let view = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, _, _| {
-            let (activity, view) = (activity.clone(), view.clone());
-            dialog.title("Review activity")
-                .child(v_flex().gap_3()
-                    .child(format!("{project} · {}", date.format("%d %B %Y")))
-                    .child(field("Activity description", Textarea::new(&activity)))
-                    .child("Applying adds the description to the project’s existing activity."))
-                .footer(confirm_footer("Apply activity"))
-                .on_ok(move |_, window, cx| {
-                    let activity = activity.read(cx).value();
-                    view.update(cx, |this, cx| {
-                        let result = this.store.apply_draft(id, &activity).and_then(|()| this.reload(cx));
-                        if let Err(error) = result {
-                            window.push_notification(format!("{error:#}"), cx);
-                            return false;
-                        }
-                        if this.open_date(date, window, cx) {
-                            this.load_editor(window, cx);
-                            this.select_view(View::Timesheet, cx);
-                        }
-                        this.report(Ok(()), "Activity applied.", cx)
-                    }).unwrap_or(false)
-                })
-        });
+        v_flex().gap_2().p_3().rounded(px(5.)).border_1().border_color(cx.theme().border).bg(cx.theme().secondary)
+            .when_some(draft.reviewed_activity.clone(), |card, activity| card.child(activity))
+            .child(muted(format!("{} · {} · {}", draft.repository, draft.author, draft.commit), cx))
+            .child(div().text_xs().child(format!("Commit date {} · Work date uses author time", draft.commit_date.format("%d %B %Y %H:%M %:z"))))
+            .when(!draft.files.is_empty(), |card| card.child(self.changed_files(saved, cx)))
+            .child(h_flex().gap_2()
+                .child(command_button(("review-draft", id as usize)).primary().label("Review activity…")
+                    .on_click(cx.listener(move |this, _, window, cx| this.review_draft(&selected, window, cx))))
+                .child(command_button(("dismiss-draft", id as usize)).label("Dismiss")
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let result = this.store.dismiss_draft(id).and_then(|()| this.reload(cx));
+                        this.report(result, "Draft dismissed.", cx);
+                    }))))
     }
 
     pub(super) fn punch_log(&self, cx: &mut Context<Self>) -> impl IntoElement {
@@ -847,6 +870,10 @@ fn panel_body() -> Div {
 
 fn muted(label: impl Into<SharedString>, cx: &App) -> Div {
     div().text_size(px(12.)).text_color(cx.theme().muted_foreground).child(label.into())
+}
+
+fn scan_message((failed, message): &(bool, String), cx: &App) -> Div {
+    muted(message.clone(), cx).when(*failed, |message| message.text_color(cx.theme().danger))
 }
 
 fn review_link(label: &'static str, summary: impl Into<SharedString>, button: Button, cx: &App) -> Div {

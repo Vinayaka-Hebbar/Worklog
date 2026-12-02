@@ -164,6 +164,74 @@ struct DescriptionArgs {
 const TOOL: &str = "stage_month_fill";
 const INSTRUCTIONS: &str = "Prepare reviewable Worklog timesheet drafts. The input contains only Git history metadata. For each supported day/project group, propose brief activity text based on its categories and cite evidence IDs within that group. Avoid inferring specific code changes, meetings, durations, or work unsupported by the evidence. For groups with work evidence, you may request local tracked-time reconciliation by listing group IDs. Never return hours, minutes, paths, or commands. Call stage_month_fill once.";
 
+const ACTIVITY_TOOL: &str = "draft_activity";
+
+pub struct ActivityRequest {
+    provider: Provider,
+    body: String,
+}
+
+impl ActivityRequest {
+    pub fn new(provider: Provider, draft: &crate::evidence::Draft) -> Result<Self> {
+        let evidence = json!({
+            "change_category": draft.change_category(),
+            "files_changed": draft.files.len(),
+        });
+        let body = serde_json::to_string_pretty(&json!({
+            "model": provider.model(),
+            "messages": [
+                { "role": "system", "content": "Write one short, plain-language Worklog activity sentence based on the Git evidence. Describe what the evidence supports. Keep the description general when details are missing. Never invent a task, component, meeting, hours, or outcomes. Return an empty description if the evidence does not support an activity. Call draft_activity once." },
+                { "role": "user", "content": evidence.to_string() }
+            ],
+            "tools": [{ "type": "function", "function": {
+                "name": ACTIVITY_TOOL,
+                "description": "Return the proposed activity description for human review.",
+                "parameters": {
+                    "type": "object", "additionalProperties": false,
+                    "required": ["description"],
+                    "properties": { "description": { "type": "string", "maxLength": 180 } }
+                }
+            }}],
+            "tool_choice": { "type": "function", "function": { "name": ACTIVITY_TOOL } }
+        }))?;
+        Ok(Self { provider, body })
+    }
+
+    pub fn provider(&self) -> &Provider {
+        &self.provider
+    }
+
+    pub fn payload(&self) -> &str {
+        &self.body
+    }
+
+    pub fn send(&self) -> Result<String> {
+        let arguments = send_tool_request(&self.provider, self.body.clone(), ACTIVITY_TOOL)?;
+        Self::decode(&arguments)
+    }
+
+    fn decode(arguments: &str) -> Result<String> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct ActivityArgs {
+            description: String,
+        }
+
+        let args: ActivityArgs = serde_json::from_str(arguments)
+            .map_err(|_| anyhow::anyhow!("The AI returned an invalid activity draft."))?;
+        let description = args.description.trim();
+        ensure!(
+            !description.is_empty(),
+            "The provider could not suggest an activity from this evidence."
+        );
+        ensure!(
+            description.chars().count() <= 180 && !description.chars().any(char::is_control),
+            "The AI returned an invalid activity description."
+        );
+        Ok(description.to_owned())
+    }
+}
+
 impl MonthRequest {
     pub fn new(provider: &Provider, history: Vec<HistoryCommit>) -> Result<Self> {
         ensure!(
@@ -262,62 +330,73 @@ impl MonthRequest {
     }
 
     pub fn send(&self) -> Result<Vec<Suggestion>> {
-        let provider = Provider::new(self.provider.endpoint(), self.provider.model())?;
-        let endpoint = Url::parse(provider.endpoint())?;
-        let mut client = Client::builder()
-            .timeout(Duration::from_secs(120))
-            .redirect(Policy::none());
-        if is_loopback(&endpoint) {
-            client = client.no_proxy();
-        }
-        if endpoint.scheme() == "http" && endpoint.host_str() == Some("localhost") {
-            client = client.resolve("localhost", ([127, 0, 0, 1], 0).into());
-        }
-        let mut request = client
-            .build()?
-            .post(endpoint)
-            .header(reqwest::header::CONTENT_TYPE, "application/json")
-            .body(self.body.clone());
-        if let Some(key) = self.provider.key()? {
-            request = request.bearer_auth(key);
-        }
-        let response = request.send().map_err(|error| {
-            anyhow::anyhow!("Could not reach the AI provider. {}", error.without_url())
-        })?;
-        ensure!(
-            response.status().is_success(),
-            "The AI provider returned HTTP {}.",
-            response.status().as_u16()
-        );
-        let mut bytes = Vec::new();
-        const MAX_RESPONSE: u64 = 512 * 1024;
-        response
-            .take(MAX_RESPONSE + 1)
-            .read_to_end(&mut bytes)
-            .context("Could not read the AI response.")?;
-        ensure!(
-            bytes.len() as u64 <= MAX_RESPONSE,
-            "The AI response is too large."
-        );
-        let value: serde_json::Value = serde_json::from_slice(&bytes)
-            .map_err(|_| anyhow::anyhow!("The AI provider returned invalid JSON."))?;
-        let calls = value.pointer("/choices/0/message/tool_calls").and_then(|calls| calls.as_array())
-            .context("The provider returned no month-fill tool call. Choose a model that supports tool calling.")?;
-        ensure!(
-            calls.len() == 1
-                && calls[0]
-                    .pointer("/function/name")
-                    .and_then(|name| name.as_str())
-                    == Some(TOOL),
-            "The AI returned an unexpected tool call."
-        );
-        let arguments = calls[0]
-            .pointer("/function/arguments")
-            .and_then(|arguments| arguments.as_str())
-            .context("The month-fill tool call has no arguments.")?;
-        self.decode(arguments)
+        let arguments = send_tool_request(&self.provider, self.body.clone(), TOOL)?;
+        self.decode(&arguments)
     }
+}
 
+fn send_tool_request(provider: &Provider, body: String, tool: &str) -> Result<String> {
+    let validated = Provider::new(provider.endpoint(), provider.model())?;
+    let endpoint = Url::parse(validated.endpoint())?;
+    let mut client = Client::builder()
+        .timeout(Duration::from_secs(120))
+        .redirect(Policy::none());
+    if is_loopback(&endpoint) {
+        client = client.no_proxy();
+    }
+    if endpoint.scheme() == "http" && endpoint.host_str() == Some("localhost") {
+        client = client.resolve("localhost", ([127, 0, 0, 1], 0).into());
+    }
+    let mut request = client
+        .build()?
+        .post(endpoint)
+        .header(reqwest::header::CONTENT_TYPE, "application/json")
+        .body(body);
+    if let Some(key) = provider.key()? {
+        request = request.bearer_auth(key);
+    }
+    let response = request.send().map_err(|error| {
+        anyhow::anyhow!("Could not reach the AI provider. {}", error.without_url())
+    })?;
+    ensure!(
+        response.status().is_success(),
+        "The AI provider returned HTTP {}.",
+        response.status().as_u16()
+    );
+    let mut bytes = Vec::new();
+    const MAX_RESPONSE: u64 = 512 * 1024;
+    response
+        .take(MAX_RESPONSE + 1)
+        .read_to_end(&mut bytes)
+        .context("Could not read the AI response.")?;
+    ensure!(
+        bytes.len() as u64 <= MAX_RESPONSE,
+        "The AI response is too large."
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes)
+        .map_err(|_| anyhow::anyhow!("The AI provider returned invalid JSON."))?;
+    let calls = value
+        .pointer("/choices/0/message/tool_calls")
+        .and_then(|calls| calls.as_array())
+        .context(
+            "The provider returned no tool call. Choose a model that supports tool calling.",
+        )?;
+    ensure!(
+        calls.len() == 1
+            && calls[0]
+                .pointer("/function/name")
+                .and_then(|name| name.as_str())
+                == Some(tool),
+        "The AI returned an unexpected tool call."
+    );
+    let arguments = calls[0]
+        .pointer("/function/arguments")
+        .and_then(|arguments| arguments.as_str())
+        .context("The AI tool call has no arguments.")?;
+    Ok(arguments.to_owned())
+}
+
+impl MonthRequest {
     fn decode(&self, arguments: &str) -> Result<Vec<Suggestion>> {
         let args: MonthToolArgs = serde_json::from_str(arguments)
             .map_err(|_| anyhow::anyhow!("The AI returned an invalid month-fill draft."))?;
@@ -387,6 +466,44 @@ impl MonthRequest {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn activity_request_contains_only_approved_metadata_and_validates_the_tool_response()
+    -> Result<()> {
+        let draft = serde_json::from_value(json!({
+            "project": 711,
+            "work_date": "2026-12-02",
+            "commit_date": "2026-12-02T10:00:00+05:30",
+            "repository": "PRIVATE_REPOSITORY",
+            "author": "PRIVATE_AUTHOR",
+            "commit": "PRIVATE_HASH",
+            "identity": "PRIVATE_ID",
+            "files": ["PRIVATE_PATH"],
+            "activity": "fix: PRIVATE_SUBJECT"
+        }))?;
+        let request = ActivityRequest::new(
+            Provider::new("https://example.invalid/v1", "test-model")?,
+            &draft,
+        )?;
+        let payload: serde_json::Value = serde_json::from_str(request.payload())?;
+        let evidence: serde_json::Value = serde_json::from_str(
+            payload["messages"][1]["content"]
+                .as_str()
+                .context("Missing evidence")?,
+        )?;
+        assert_eq!(
+            evidence,
+            json!({ "change_category": "fix", "files_changed": 1 })
+        );
+        assert!(!request.payload().contains("PRIVATE_"));
+        assert_eq!(
+            ActivityRequest::decode(r#"{"description":"Fixed an issue."}"#)?,
+            "Fixed an issue."
+        );
+        assert!(ActivityRequest::decode(r#"{"description":"Fixed an issue.","hours":1}"#).is_err());
+        assert!(ActivityRequest::decode(r#"{"description":""}"#).is_err());
+        Ok(())
+    }
 
     #[test]
     fn payload_uses_local_aliases_and_rejects_unfounded_tools() -> Result<()> {

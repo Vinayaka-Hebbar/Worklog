@@ -1,4 +1,4 @@
-use std::{collections::BTreeSet, io::Write, path::Path, process::{Command, Output, Stdio}};
+use std::{collections::BTreeSet, io::Write, ops::RangeInclusive, path::Path, process::{Command, Output, Stdio}};
 
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, FixedOffset, NaiveDate};
@@ -23,7 +23,16 @@ pub struct Draft {
     pub commit: String,
     pub identity: String,
     pub files: Vec<String>,
-    pub activity: String,
+    #[serde(rename = "activity")]
+    subject: String,
+    #[serde(default)]
+    pub reviewed_activity: Option<String>,
+}
+
+impl Draft {
+    pub fn change_category(&self) -> ChangeCategory {
+        subject_category(&self.subject)
+    }
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Output> {
@@ -41,8 +50,8 @@ pub fn repository_name(path: &Path) -> Result<String> {
     Ok(root.file_name().unwrap_or(root.as_os_str()).to_string_lossy().into_owned())
 }
 
-fn check_repository(path: &Path) -> Result<()> {
-    let output = git(path, &["rev-parse", "--is-inside-work-tree"])?;
+fn check_repository(path: &Path, run_git: &impl Fn(&Path, &[&str]) -> Result<Output>) -> Result<()> {
+    let output = run_git(path, &["rev-parse", "--is-inside-work-tree"])?;
     ensure!(output.stdout.trim_ascii() == b"true", "Choose a repository working tree.");
     Ok(())
 }
@@ -83,8 +92,7 @@ pub(crate) fn month_history_with(
     let mut seen = BTreeSet::new();
     for repository in repositories {
         let path = Path::new(&repository.path);
-        let working_tree = run_git(path, &["rev-parse", "--is-inside-work-tree"])?;
-        ensure!(working_tree.stdout.trim_ascii() == b"true", "Choose a repository working tree.");
+        check_repository(path, &run_git)?;
         let authors: Vec<_> = repository.authors.split(',').map(str::trim).filter(|author| !author.is_empty()).collect();
         let log = run_git(path, &[
             "log", "--all", "--no-merges", "--use-mailmap", "--no-notes", "--no-show-signature",
@@ -132,32 +140,41 @@ fn subject_category(subject: &str) -> ChangeCategory {
     }
 }
 
-pub fn scan(repositories: &[Repository], day: NaiveDate, timezone: Tz) -> Result<Vec<Draft>> {
+pub fn scan(repositories: &[Repository], dates: RangeInclusive<NaiveDate>, timezone: Tz) -> Result<Vec<Draft>> {
+    scan_with(repositories, dates, timezone, git)
+}
+
+fn scan_with(
+    repositories: &[Repository],
+    dates: RangeInclusive<NaiveDate>,
+    timezone: Tz,
+    run_git: impl Fn(&Path, &[&str]) -> Result<Output>,
+) -> Result<Vec<Draft>> {
     let mut drafts = Vec::new();
     let mut seen = BTreeSet::new();
     for repository in repositories {
         let path = Path::new(&repository.path);
-        check_repository(path)?;
-        let log = git(path, &["log", "--all", "--no-merges", "--use-mailmap", "-z",
+        check_repository(path, &run_git)?;
+        let log = run_git(path, &["log", "--all", "--no-merges", "--use-mailmap", "-z",
             "--format=%H%x00%aI%x00%cI%x00%aN%x00%aE%x00%s%x00%B"])?;
         let authors: Vec<_> = repository.authors.split(',').map(str::trim).filter(|author| !author.is_empty()).collect();
         for fields in log.stdout.strip_suffix(b"\0").unwrap_or(&log.stdout).split(|byte| *byte == 0).collect::<Vec<_>>().chunks_exact(7) {
             let [commit, author_date, commit_date, author, email, subject, body] = fields else { continue };
             let [commit, author_date, commit_date, author, email, subject, body] =
                 [commit, author_date, commit_date, author, email, subject, body].map(|field| String::from_utf8_lossy(field));
-            let author_date = DateTime::parse_from_rfc3339(&author_date)?;
-            if author_date.with_timezone(&timezone).date_naive() != day
+            let day = DateTime::parse_from_rfc3339(&author_date)?.with_timezone(&timezone).date_naive();
+            if !dates.contains(&day)
                 || !authors.iter().any(|name| author.eq_ignore_ascii_case(name) || email.eq_ignore_ascii_case(name)) {
                 continue;
             }
             let identity = match body.lines().rev().find_map(|line| line.strip_prefix("Change-Id:").map(str::trim).filter(|value| !value.is_empty())) {
                 Some(change_id) => change_id.to_owned(),
-                None => patch_id(path, &commit)?,
+                None => patch_id(run_git(path, &["show", "--format=", "--patch", "--no-ext-diff", "--no-textconv", &commit, "--"])?, &commit)?,
             };
-            if !seen.insert((repository.project, identity.clone())) {
+            if !seen.insert((day, repository.project, identity.clone())) {
                 continue;
             }
-            let files = git(path, &["diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z", &commit])?;
+            let files = run_git(path, &["diff-tree", "--root", "--no-commit-id", "-r", "--name-only", "-z", &commit])?;
             drafts.push(Draft {
                 project: repository.project,
                 work_date: day,
@@ -168,15 +185,15 @@ pub fn scan(repositories: &[Repository], day: NaiveDate, timezone: Tz) -> Result
                 identity,
                 files: files.stdout.split(|byte| *byte == 0).filter(|file| !file.is_empty())
                     .map(|file| String::from_utf8_lossy(file).into_owned()).collect(),
-                activity: subject.trim().to_owned(),
+                subject: subject.trim().to_owned(),
+                reviewed_activity: None,
             });
         }
     }
     Ok(drafts)
 }
 
-fn patch_id(path: &Path, commit: &str) -> Result<String> {
-    let patch = git(path, &["show", "--format=", "--patch", "--no-ext-diff", "--no-textconv", commit, "--"])?;
+fn patch_id(patch: Output, commit: &str) -> Result<String> {
     let mut process = Command::new("git").arg("patch-id").arg("--stable")
         .stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::piped()).spawn()?;
     let mut input = process.stdin.take().context("Could not open Git patch input.")?;
@@ -186,4 +203,95 @@ fn patch_id(path: &Path, commit: &str) -> Result<String> {
     ensure!(output.status.success(), "Git patch ID failed. {}", String::from_utf8_lossy(&output.stderr).trim());
     written?;
     Ok(String::from_utf8_lossy(&output.stdout).split_whitespace().next().unwrap_or(commit).to_owned())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::store::Store;
+
+    #[test]
+    fn undo_preserves_previous_activity_and_refuses_to_overwrite_newer_edits() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let project = store.projects()?[0].id;
+        let commit_date = DateTime::parse_from_rfc3339("2026-12-01T10:00:00+05:30")?;
+        let date = commit_date.date_naive();
+        store.add_drafts(&[Draft {
+            project, work_date: date, commit_date, repository: "Test repo".into(),
+            author: "Test author".into(), commit: "commit".into(), identity: "identity".into(),
+            files: Vec::new(), subject: "fix: Test issue".into(), reviewed_activity: None,
+        }])?;
+        let mut entry = crate::timesheet::Entry::default();
+        entry.allocation_mut(project).activity = "Manual activity.".into();
+        entry.allocation_mut(project).minutes = 40;
+        store.save_entry(date, &entry)?;
+        let id = store.pending()?[0].id;
+        let saved_entry = |store: &Store| {
+            store.month(date)?.into_iter().find_map(|(day, entry)| (day == date).then_some(entry))
+                .context("Missing test entry")
+        };
+        store.apply_draft(id, "Reviewed activity.")?;
+        assert!(store.applied_drafts()?[0].can_undo);
+        store.undo_draft(id)?;
+        assert_eq!(saved_entry(&store)?, entry);
+        assert_eq!(store.pending()?[0].id, id);
+
+        store.apply_draft(id, "Reviewed activity.")?;
+        entry.allocation_mut(project).activity = "Edited after application.".into();
+        store.save_entry(date, &entry)?;
+        assert!(store.undo_draft(id).is_err());
+        assert_eq!(saved_entry(&store)?, entry);
+        Ok(())
+    }
+
+    #[test]
+    fn month_scan_queues_matching_commits_on_their_reporting_dates_once() -> Result<()> {
+        let target = Path::new(env!("CARGO_MANIFEST_DIR")).join("target");
+        std::fs::create_dir_all(&target)?;
+        let repo = tempfile::tempdir_in(target)?;
+        let path = repo.path();
+        let run = |path: &Path, args: &[&str], timestamp: &str| -> Result<Output> {
+            let output = Command::new("git").arg("-C").arg(path)
+                .arg("-c").arg(format!("safe.directory={}", path.display().to_string().replace('\\', "/")))
+                .arg("-c").arg(format!("core.hooksPath={}", path.join("no-hooks").display()))
+                .args(["-c", "user.name=Test Author", "-c", "user.email=author@example.invalid", "-c", "commit.gpgsign=false"])
+                .env("GIT_AUTHOR_DATE", timestamp).env("GIT_COMMITTER_DATE", timestamp)
+                .args(args).output()?;
+            ensure!(output.status.success(), "Test Git command failed: {}", String::from_utf8_lossy(&output.stderr));
+            Ok(output)
+        };
+        run(path, &["init", "--quiet"], "2026-12-01T10:00:00Z")?;
+        run(path, &["commit", "--quiet", "--allow-empty", "-m", "First activity"], "2026-12-01T10:00:00Z")?;
+        run(path, &["commit", "--quiet", "--allow-empty", "-m", "Second activity"], "2026-12-01T22:00:00Z")?;
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let project = store.projects()?[0].id;
+        let repositories = [Repository {
+            name: "Test repository".into(), path: path.to_string_lossy().into_owned(),
+            project, authors: "author@example.invalid".into(),
+        }];
+        let first = NaiveDate::from_ymd_opt(2026, 12, 1).context("Test date")?;
+        let second = first.succ_opt().context("Test date")?;
+        let scan = |dates| scan_with(&repositories, dates, chrono_tz::Asia::Kolkata, |path, args| {
+            run(path, args, "2026-12-01T10:00:00Z")
+        });
+        let selected = scan(second..=second)?;
+        assert_eq!(selected.len(), 1);
+        assert_eq!(selected[0].subject, "Second activity");
+        assert_eq!(store.add_drafts(&selected)?, 1);
+        let month = scan(first..=second)?;
+        assert_eq!(store.add_drafts(&month)?, 1);
+        assert_eq!(store.add_drafts(&month)?, 0);
+        let pending = store.pending()?;
+        assert_eq!(pending.iter().map(|draft| draft.draft.work_date).collect::<Vec<_>>(), [second, first]);
+        let dismissed = pending[0].id;
+        let applied = pending[1].id;
+        store.dismiss_draft(dismissed)?;
+        store.apply_draft(applied, "Reviewed first activity.")?;
+        assert!(store.pending()?.is_empty());
+        assert_eq!(store.add_drafts(&month)?, 1);
+        assert_eq!(store.pending()?.iter().map(|draft| draft.id).collect::<Vec<_>>(), [dismissed]);
+        assert_eq!(store.applied_drafts()?[0].saved.id, applied);
+        assert_eq!(store.add_drafts(&month)?, 0);
+        Ok(())
+    }
 }
