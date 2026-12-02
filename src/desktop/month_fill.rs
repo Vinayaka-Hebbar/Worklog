@@ -7,6 +7,7 @@ use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{WindowExt as _, checkbox::Checkbox};
 
 use super::*;
+use super::ai_request_preview::AiRequestPreview;
 use crate::{
     ai::{MonthRequest, Provider, Suggestion},
     timesheet::{TrackedTime, hours, reporting_day_bounds, time_text, tracked_project_minutes},
@@ -23,7 +24,7 @@ struct MonthFill {
 
 enum Stage {
     Scanning,
-    Preview(Arc<MonthRequest>),
+    Preview(Arc<MonthRequest>, Entity<AiRequestPreview>),
     Sending,
     Review(Review),
     Failed,
@@ -98,7 +99,14 @@ impl Desktop {
                 let scanned = scanner.await;
                 let _ = fill.update(cx, |fill, cx| {
                     match scanned {
-                        Ok(request) => fill.stage = Stage::Preview(Arc::new(request)),
+                        Ok(request) => {
+                            let preview = cx.new(|_| AiRequestPreview::new(
+                                &fill.provider,
+                                request.payload(),
+                                "Send Git dates, change categories, file counts, and temporary IDs to draft activities for this month.",
+                            ));
+                            fill.stage = Stage::Preview(Arc::new(request), preview);
+                        }
                         Err(error) => {
                             fill.stage = Stage::Failed;
                             fill.error = Some(format!("{error:#}"));
@@ -128,7 +136,7 @@ impl Desktop {
 
 impl MonthFill {
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let Stage::Preview(request) = &self.stage else {
+        let Stage::Preview(request, preview) = &self.stage else {
             return;
         };
         let active = self.desktop.update(cx, |desktop, _| desktop.store.ai_provider())
@@ -147,6 +155,7 @@ impl MonthFill {
             }
         }
         let request = request.clone();
+        let preview = preview.clone();
         self.stage = Stage::Sending;
         self.error = None;
         cx.notify();
@@ -162,7 +171,7 @@ impl MonthFill {
                 match review {
                     Ok(review) => fill.stage = Stage::Review(review),
                     Err(error) => {
-                        fill.stage = Stage::Preview(request);
+                        fill.stage = Stage::Preview(request, preview);
                         fill.error = Some(format!("{error:#}"));
                     }
                 }
@@ -409,27 +418,14 @@ impl Render for MonthFill {
                 .into_any_element(),
             Stage::Sending => div().child("Waiting for the provider…").into_any_element(),
             Stage::Failed => div().into_any_element(),
-            Stage::Preview(request) => {
+            Stage::Preview(_, preview) => {
                 footer = footer.child(
                     command_button("send-month-fill")
                         .primary()
                         .label("Send request")
                         .on_click(cx.listener(|fill, _, window, cx| fill.send(window, cx))),
                 );
-                let payload = request.payload().to_owned();
-                let copy = payload.clone();
-                v_flex().gap_2()
-                    .child(div().text_sm().child(self.provider.endpoint().to_owned()))
-                    .child(div().text_xs().text_color(theme.muted_foreground)
-                        .child("The request contains Git history categories and temporary IDs. Review the outgoing JSON before sending."))
-                    .child(div().id("month-fill-payload").max_h(body_height).overflow_scroll().p_2()
-                        .bg(theme.secondary).rounded(CONTROL_RADIUS).text_xs().font_family("monospace")
-                        .children(payload.lines().map(|line| {
-                            div().whitespace_nowrap().child(line.replace(' ', "\u{00a0}"))
-                        })))
-                    .child(command_button("copy-month-fill").ghost().label("Copy request")
-                        .on_click(move |_, _, cx| cx.write_to_clipboard(ClipboardItem::new_string(copy.clone()))))
-                    .into_any_element()
+                preview.clone().into_any_element()
             }
             Stage::Review(review) => {
                 footer = footer.child(

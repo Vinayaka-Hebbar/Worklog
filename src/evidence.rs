@@ -33,6 +33,10 @@ impl Draft {
     pub fn change_category(&self) -> ChangeCategory {
         subject_category(&self.subject)
     }
+
+    pub fn subject(&self) -> &str {
+        &self.subject
+    }
 }
 
 fn git(path: &Path, args: &[&str]) -> Result<Output> {

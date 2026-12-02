@@ -7,6 +7,7 @@ use gpui_kit::component::{
     tree::{Tree, TreeItem},
 };
 
+use super::ai_request_preview::AiRequestPreview;
 use super::*;
 use crate::{
     ai::{ActivityRequest, Provider},
@@ -149,7 +150,11 @@ impl Desktop {
         if !self.can_switch_day(cx) {
             return;
         }
-        let activity = textarea(saved.draft.reviewed_activity.as_deref().unwrap_or_default(), window, cx);
+        let activity = textarea(
+            saved.draft.reviewed_activity.as_deref().unwrap_or_default(),
+            window,
+            cx,
+        );
         let id = saved.id;
         let date = saved.draft.work_date;
         let project = self.project_name(saved.draft.project).to_owned();
@@ -235,23 +240,25 @@ impl ActivityReview {
         };
         self.error = None;
         cx.notify();
+        let preview = cx.new(|_| {
+            AiRequestPreview::new(
+                request.provider(),
+                request.payload(),
+                format!("Git subject to send · {}", request.subject()),
+            )
+        });
         let review = cx.entity().downgrade();
-        window.open_dialog(cx, move |dialog, window, cx| {
+        window.open_dialog(cx, move |dialog, _, _| {
             let (request, review) = (request.clone(), review.clone());
-            dialog.title("Preview AI activity request").width(px(520.))
-                .child(v_flex().gap_2()
-                    .child(request.provider().endpoint().to_owned())
-                    .child(div().text_xs().text_color(cx.theme().muted_foreground)
-                        .child("The provider receives the change category and file count. It may have too little detail to name the task."))
-                    .child(div().id("activity-request-json").max_h(window.viewport_size().height * 0.5)
-                        .overflow_scroll().p_2().rounded(CONTROL_RADIUS).bg(cx.theme().secondary)
-                        .text_xs().font_family("monospace")
-                        .children(request.payload().lines().map(|line| {
-                            div().whitespace_nowrap().child(line.replace(' ', "\u{00a0}"))
-                        }))))
+            dialog
+                .title("Preview AI activity request")
+                .width(px(520.))
+                .child(preview.clone())
                 .footer(super::modules::confirm_footer("Send request"))
                 .on_ok(move |_, window, cx| {
-                    review.update(cx, |review, cx| review.send(request.clone(), window, cx)).unwrap_or(false)
+                    review
+                        .update(cx, |review, cx| review.send(request.clone(), window, cx))
+                        .unwrap_or(false)
                 })
         });
     }
@@ -332,6 +339,19 @@ impl Render for ActivityReview {
                             ),
                     ),
             )
+            .when(!self.draft.subject().is_empty(), |body| {
+                body.child(
+                    v_flex()
+                        .gap_1()
+                        .child(
+                            div()
+                                .text_xs()
+                                .text_color(cx.theme().muted_foreground)
+                                .child("Git subject"),
+                        )
+                        .child(div().text_sm().child(self.draft.subject().to_owned())),
+                )
+            })
             .child(field("Activity description", Textarea::new(&self.activity)))
             .when_some(self.error.clone(), |body, error| {
                 body.child(div().text_xs().text_color(cx.theme().danger).child(error))
