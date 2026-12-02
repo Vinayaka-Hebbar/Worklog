@@ -6,7 +6,7 @@ use gpui_kit::component::WindowExt as _;
 use super::*;
 use crate::{
     export::{ExportFormat, export_month},
-    timesheet::{hours, month_totals},
+    timesheet::{WorkCalendar, hours, month_totals},
 };
 
 const FORMATS: [ExportFormat; 3] = [ExportFormat::Xlsx, ExportFormat::Csv, ExportFormat::Html];
@@ -15,6 +15,7 @@ struct ExportDialog {
     month: NaiveDate,
     entries: Arc<[(NaiveDate, Entry)]>,
     projects: Arc<[Project]>,
+    calendar: WorkCalendar,
     format: Choice,
     folder: Entity<InputState>,
     busy: bool,
@@ -34,7 +35,7 @@ impl Desktop {
             let format = choice(vec!["Excel workbook (.xlsx)", "CSV spreadsheet (.csv)", "Printable report (.html)"], window, cx);
             let subscription = cx.subscribe(&format, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| cx.notify());
             ExportDialog {
-                month, entries, projects, format,
+                month, entries, projects, format, calendar: self.profile.calendar.clone(),
                 folder: input(&directory.to_string_lossy(), window, cx),
                 busy: false, feedback: None, _format_subscription: subscription,
             }
@@ -82,10 +83,11 @@ impl ExportDialog {
         let folder = PathBuf::from(folder.trim());
         let (month, format) = (self.month, self.format(cx));
         let (entries, projects) = (self.entries.clone(), self.projects.clone());
+        let calendar = self.calendar.clone();
         self.busy = true;
         self.feedback = None;
         cx.notify();
-        let export = cx.background_spawn(async move { export_month(&folder, month, &entries, &projects, format) });
+        let export = cx.background_spawn(async move { export_month(&folder, month, &entries, &projects, &calendar, format) });
         cx.spawn(async move |view, cx| {
             let result = export.await;
             let _ = view.update(cx, |view, cx| {
@@ -102,8 +104,8 @@ impl ExportDialog {
 
 impl Render for ExportDialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let totals = month_totals(&self.entries);
-        let remaining = self.entries.iter().filter(|(date, entry)| entry.totals(*date).allocation_variance() != 0).count();
+        let totals = month_totals(&self.entries, &self.calendar);
+        let remaining = self.entries.iter().filter(|(date, entry)| entry.totals(*date, &self.calendar).allocation_variance() != 0).count();
         let file = format!("worklog-{}.{}", self.month.format("%Y-%m"), self.format(cx).extension());
         let theme = cx.theme();
         v_flex().gap_3().text_size(px(13.))

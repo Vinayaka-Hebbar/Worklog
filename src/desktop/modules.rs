@@ -1,6 +1,7 @@
 use std::path::PathBuf;
 
 use anyhow::{Context as _, Result, ensure};
+use chrono::TimeZone as _;
 use gpui_kit::component::{
     WindowExt as _,
     dialog::{DialogAction, DialogClose, DialogFooter},
@@ -12,7 +13,7 @@ use crate::{
     evidence,
     store::TaskStatus,
     swipes::{self, Mapping, SwipeDay},
-    timesheet::{Leave, hours, month_totals, signed_hours},
+    timesheet::{Leave, hours, month_totals, parse_time, signed_hours, time_text},
 };
 
 impl Desktop {
@@ -20,7 +21,7 @@ impl Desktop {
         let active = self.active_punch();
         let active_tasks = self.todos.iter().filter(|task| task.status != TaskStatus::Done).count();
         let month = self.month.format("%B %Y");
-        let totals = month_totals(&self.days);
+        let totals = month_totals(&self.days, &self.profile.calendar);
         let recent = panel_body().when(self.punches.iter().all(|punch| punch.end.is_none()), |body| {
             body.child(muted("No completed sessions yet.", cx))
         }).children(self.punches.iter().filter(|punch| punch.end.is_some()).take(5)
@@ -298,7 +299,73 @@ impl Desktop {
     pub(super) fn punch_log(&self, cx: &mut Context<Self>) -> impl IntoElement {
         module("punch-log").child(title("Punch clock"))
             .when(self.punches.is_empty(), |body| body.child("Punch in to start the first session."))
-            .children(self.punches.iter().map(|punch| card(cx).child(self.punch_description(punch))))
+            .children(self.punches.iter().map(|punch| {
+                let session = punch.clone();
+                card(cx).child(h_flex().gap_2().justify_between()
+                    .child(div().flex_1().min_w_0().child(self.punch_description(punch)))
+                    .when(punch.end.is_some(), |row| row.child(
+                        command_button(("edit-punch", punch.id as usize)).label("Edit session…").flex_shrink_0()
+                            .on_click(cx.listener(move |view, _, window, cx| view.edit_punch(&session, window, cx))),
+                    )))
+            }))
+    }
+
+    fn edit_punch(&mut self, punch: &Punch, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(end) = punch.end else { return; };
+        let history = match self.store.punch_corrections(punch.id) {
+            Ok(history) => std::rc::Rc::new(history),
+            Err(error) => {
+                dialog_result(self, Err(error), "", window, cx);
+                return;
+            }
+        };
+        let timezone = self.profile.timezone;
+        let inputs = [punch.start, end].map(|instant| {
+            let local = instant.with_timezone(&timezone);
+            [
+                input(&local.date_naive().to_string(), window, cx),
+                input(&time_text(Some(local.time())), window, cx),
+            ]
+        });
+        let punch = punch.clone();
+        let title = self.punch_description(&punch);
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let format_time = |value: DateTime<Utc>| {
+                value.with_timezone(&timezone).format("%d %b %Y %H:%M %:z").to_string()
+            };
+            let (inputs, punch, view) = (inputs.clone(), punch.clone(), view.clone());
+            dialog.title("Edit punch session").width(px(480.))
+                .child(v_flex().id("edit-punch-body").max_h(window.viewport_size().height * 0.65)
+                    .overflow_y_scrollbar().gap_3()
+                    .child(muted(title.clone(), cx))
+                    .children(["Start", "End"].into_iter().zip(&inputs).map(|(label, [date, time])| {
+                        h_flex().gap_2()
+                            .child(div().flex_1().min_w_0().child(entry_field(format!("{label} date"), date)))
+                            .child(div().flex_1().min_w_0().child(super::editor::time_entry_field(label, time, timezone)))
+                    }))
+                    .child(muted(format!("Reporting timezone · {}", timezone.name()), cx))
+                    .when(!history.is_empty(), |body| body
+                        .child(div().font_semibold().child("Correction history"))
+                        .children(history.iter().map(|correction| {
+                            let [old_start, old_end] = correction.before.map(format_time);
+                            let [new_start, new_end] = correction.after.map(format_time);
+                            v_flex().gap_1().text_xs()
+                                .child(format_time(correction.changed))
+                                .child(format!("Before · {old_start} to {old_end}"))
+                                .child(format!("After · {new_start} to {new_end}"))
+                        }))))
+                .footer(confirm_footer("Save correction"))
+                .on_ok(move |_, window, cx| view.update(cx, |view, cx| {
+                    let result = (|| {
+                        let start = corrected_punch_time(&inputs[0], punch.start, timezone, cx)?;
+                        let end = corrected_punch_time(&inputs[1], end, timezone, cx)?;
+                        view.store.correct_punch(&punch, start, end)?;
+                        view.reload(cx)
+                    })();
+                    dialog_result(view, result, "Session updated. Review tracked time again for any affected timesheet days.", window, cx)
+                }).unwrap_or(false))
+        });
     }
 
     fn punch_description(&self, punch: &Punch) -> String {
@@ -316,8 +383,9 @@ impl Desktop {
     }
 
     pub(super) fn history(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let totals = month_totals(&self.days);
-        let differences = self.days.iter().map(|(date, entry)| entry.totals(*date).allocation_variance());
+        let calendar = &self.profile.calendar;
+        let totals = month_totals(&self.days, calendar);
+        let differences = self.days.iter().map(|(date, entry)| entry.totals(*date, calendar).allocation_variance());
         let (unallocated, overallocated) = differences.fold((0, 0), |(less, more), difference| {
             (less + difference.max(0), more + (-difference).max(0))
         });
@@ -332,7 +400,7 @@ impl Desktop {
                 .child(format!("{} h actual · {} h target · {} h variance", hours(totals.actual), hours(totals.target), signed_hours(totals.target_variance())))
                 .child(format!("{} h unallocated · {} h overallocated", hours(unallocated), hours(overallocated)))
                 .children(self.projects.iter().map(|project| {
-                    let minutes = self.days.iter().filter(|(_, entry)| entry.leave.is_none())
+                    let minutes = self.days.iter().filter(|(date, entry)| !calendar.is_full_day_leave(*date, entry))
                         .filter_map(|(_, entry)| entry.allocations.get(project.id)).map(|allocation| allocation.minutes).sum();
                     div().child(format!("{} · {} h", project.name, hours(minutes)))
                 }))
@@ -426,14 +494,16 @@ impl Desktop {
         let date = self.selected.to_string();
         let start = input(&date, window, cx);
         let end = input(&date, window, cx);
+        let duration = input("", window, cx);
         let kind = choice(vec!["Sick leave", "Vacation", "Restricted holiday", "Public holiday"], window, cx);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, _| {
-            let (start, end, kind, view) = (start.clone(), end.clone(), kind.clone(), view.clone());
+            let (start, end, duration, kind, view) = (start.clone(), end.clone(), duration.clone(), kind.clone(), view.clone());
             dialog.title("Record leave").child(v_flex().gap_3()
                 .child(field("Leave code", select(&kind)))
                 .child(entry_field("Start date · YYYY-MM-DD", &start))
-                .child(entry_field("End date · YYYY-MM-DD", &end)))
+                .child(entry_field("End date · YYYY-MM-DD", &end))
+                .child(entry_field("Partial leave minutes (blank for full day)", &duration)))
                 .footer(confirm_footer("Preview dates")).on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| {
                         let preview = (|| {
@@ -443,11 +513,22 @@ impl Desktop {
                             ensure!(start >= this.month && end.year() == this.month.year() && end.month() == this.month.month(),
                                 "Choose dates in the open month.");
                             let leave = [Leave::Sick, Leave::Vacation, Leave::Restricted, Leave::Public][selected_index(&kind, cx)];
+                            let duration = value(&duration, cx);
+                            let minutes = if duration.is_empty() {
+                                None
+                            } else {
+                                let minutes: i32 = duration.parse().context("Enter partial leave in whole minutes.")?;
+                                ensure!(leave != Leave::Public && (1..this.profile.calendar.daily_target).contains(&minutes),
+                                    "Partial leave must be shorter than the daily target and use a non-public leave code.");
+                                Some(minutes)
+                            };
                             let days: Vec<_> = this.days.iter().filter(|(date, entry)| {
-                                *date >= start && *date <= end && date.weekday().number_from_monday() <= 5 && entry.leave != Some(Leave::Public)
+                                *date >= start && *date <= end && this.profile.calendar.is_workday(*date)
+                                    && this.profile.calendar.leave(*date, entry) != Some(Leave::Public)
                             }).map(|(date, entry)| {
                                 let mut entry = entry.clone();
                                 entry.leave = Some(leave);
+                                entry.leave_minutes = minutes;
                                 (*date, entry)
                             }).collect();
                             ensure!(!days.is_empty(), "No working days are eligible in this range.");
@@ -476,9 +557,13 @@ impl Desktop {
                 let dates = days.iter().map(|(date, _)| date.format("%d %b").to_string()).collect::<Vec<_>>().join(", ");
                 let affected = days.iter().filter(|(_, entry)| entry.login.is_some() || entry.additions > 0
                     || entry.allocations.iter().any(|item| item.minutes > 0 || !item.activity.is_empty())).count();
+                let partial = days.first().and_then(|(_, entry)| entry.leave_minutes);
                 dialog.title("Confirm leave")
                     .child(v_flex().gap_3().child(dates)
-                        .when(affected > 0, |content| content.child(format!("{affected} days have existing work. Remove leave to restore the underlying entries."))))
+                        .when_some(partial, |content, minutes| content.child(format!(
+                            "Reduce each day's target by {minutes} minutes. Recorded work stays reportable."
+                        )))
+                        .when(affected > 0 && partial.is_none(), |content| content.child(format!("{affected} days have existing work. Remove leave to restore the underlying entries."))))
                     .footer(confirm_footer("Record leave")).on_ok(move |_, window, cx| {
                         view.update(cx, |this, cx| {
                             let result = this.store.save_leave(&days).and_then(|()| this.reload(cx));
@@ -496,14 +581,19 @@ impl Desktop {
         let date = input("Date", window, cx);
         let time = input("Time", window, cx);
         let format = input("%Y-%m-%d", window, cx);
-        let breaks = input("30", window, cx);
+        let calendar = self.profile.calendar.clone();
+        let breaks = input(&calendar.swipe_break.to_string(), window, cx);
         let rounding = choice(vec!["Keep recorded minute", "Floor to ten minutes"], window, cx);
-        let fallback = choice(vec!["Skip missing logout", "Estimate eight hours"], window, cx);
+        rounding.update(cx, |state, cx| {
+            state.set_selected_index(Some(IndexPath { row: usize::from(calendar.round_swipes), ..IndexPath::default() }), window, cx);
+        });
+        let fallback = choice(vec!["Skip missing logout", "Estimate on office days"], window, cx);
         let view = cx.entity().downgrade();
         let month = self.month;
         window.open_dialog(cx, move |dialog, _, _| {
             let (path, date, time, format, breaks, rounding, fallback, view) =
                 (path.clone(), date.clone(), time.clone(), format.clone(), breaks.clone(), rounding.clone(), fallback.clone(), view.clone());
+            let calendar = calendar.clone();
             dialog.title("Import swipe CSV").child(v_flex().gap_2()
                 .child(entry_field("CSV file path", &path))
                 .child(entry_field("Date column", &date)).child(entry_field("Time column", &time))
@@ -523,6 +613,7 @@ impl Desktop {
                         date: value(&date, cx), time: value(&time, cx), date_format: value(&format, cx),
                         floor_to_ten: selected_index(&rounding, cx) == 1, break_minutes,
                         estimate_missing_logout: selected_index(&fallback, cx) == 1,
+                        calendar: calendar.clone(),
                     };
                     let view = view.clone();
                     let _ = view.update(cx, |view, cx| view.report(Ok(()), "Reading swipe CSV…", cx));
@@ -554,7 +645,7 @@ impl Desktop {
     fn preview_swipes(&mut self, mut days: Vec<SwipeDay>, window: &mut Window, cx: &mut Context<Self>) {
         for day in &mut days {
             if self.days.iter().any(|(date, entry)| *date == day.date &&
-                (entry.login.is_some() || entry.leave.is_some() || entry.additions > 0)) {
+                (entry.login.is_some() || self.profile.calendar.is_full_day_leave(*date, entry) || entry.additions > 0)) {
                 day.entry = None;
                 day.note.push_str("Existing times or leave. Skipped.");
             }
@@ -599,6 +690,25 @@ impl Desktop {
 }
 
 fn value(input: &Entity<InputState>, cx: &App) -> String { input.read(cx).value().trim().to_owned() }
+
+fn corrected_punch_time(
+    fields: &[Entity<InputState>; 2],
+    original: DateTime<Utc>,
+    timezone: chrono_tz::Tz,
+    cx: &App,
+) -> Result<DateTime<Utc>> {
+    let date = NaiveDate::parse_from_str(&value(&fields[0], cx), "%Y-%m-%d")
+        .context("Enter a date in YYYY-MM-DD format.")?;
+    let time_input = value(&fields[1], cx);
+    let time = parse_time(&time_input)?.context("Choose a time for both ends of the session.")?;
+    let previous = original.with_timezone(&timezone);
+    if date == previous.date_naive() && time_input == time_text(Some(previous.time())) {
+        return Ok(original);
+    }
+    timezone.from_local_datetime(&date.and_time(time)).single()
+        .map(|instant| instant.with_timezone(&Utc))
+        .context("That time is skipped or repeated in the reporting timezone. Choose an unambiguous time.")
+}
 
 fn browse_repository(path: &Entity<InputState>, window: &mut Window, cx: &mut App) {
     let result = cx.prompt_for_paths(PathPromptOptions {

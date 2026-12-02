@@ -1,9 +1,52 @@
+use std::collections::{BTreeMap, BTreeSet};
+
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Datelike, NaiveDate, NaiveTime, TimeZone, Timelike, Utc};
 use chrono_tz::{GapInfo, Tz};
 use serde::{Deserialize, Serialize};
 
-pub const DAILY_TARGET: i32 = 480;
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WorkCalendar {
+    pub working_days: [bool; 7],
+    pub office_days: [bool; 7],
+    pub daily_target: i32,
+    pub swipe_break: i32,
+    pub round_swipes: bool,
+    pub holidays: BTreeSet<NaiveDate>,
+}
+
+impl Default for WorkCalendar {
+    fn default() -> Self {
+        Self {
+            working_days: [true, true, true, true, true, false, false],
+            office_days: [false, true, true, true, false, false, false],
+            daily_target: 480,
+            swipe_break: 30,
+            round_swipes: false,
+            holidays: BTreeSet::new(),
+        }
+    }
+}
+
+impl WorkCalendar {
+    pub fn is_workday(&self, date: NaiveDate) -> bool {
+        self.working_days[date.weekday().num_days_from_monday() as usize]
+    }
+
+    pub fn is_office_day(&self, date: NaiveDate) -> bool {
+        self.is_workday(date) && self.office_days[date.weekday().num_days_from_monday() as usize]
+            && !self.holidays.contains(&date)
+    }
+
+    pub fn leave(&self, date: NaiveDate, entry: &Entry) -> Option<Leave> {
+        if self.holidays.contains(&date) { Some(Leave::Public) } else { entry.leave }
+    }
+
+    pub fn is_full_day_leave(&self, date: NaiveDate, entry: &Entry) -> bool {
+        self.leave(date, entry).is_some_and(|leave| leave == Leave::Public || entry.leave_minutes.is_none())
+    }
+}
 
 #[derive(Clone, Debug)]
 pub struct Project {
@@ -53,6 +96,8 @@ pub struct Entry {
     pub additions: i32,
     pub allocations: Vec<Allocation>,
     pub leave: Option<Leave>,
+    #[serde(default)]
+    pub leave_minutes: Option<i32>,
 }
 
 impl Entry {
@@ -64,6 +109,10 @@ impl Entry {
     }
 
     pub fn validate(&self) -> Result<()> {
+        if let Some(minutes) = self.leave_minutes {
+            ensure!(matches!(self.leave, Some(Leave::Restricted | Leave::Sick | Leave::Vacation))
+                && (1..1440).contains(&minutes), "Enter valid partial-day leave minutes.");
+        }
         ensure!(self.breaks >= 0 && self.additions >= 0, "Use nonnegative minutes.");
         ensure!(self.allocations.iter().all(|item| item.minutes >= 0), "Use nonnegative allocation minutes.");
         match (self.login, self.logout) {
@@ -80,26 +129,30 @@ impl Entry {
         Ok(())
     }
 
-    pub fn totals(&self, date: NaiveDate) -> Totals {
-        if self.leave.is_some() {
+    pub fn totals(&self, date: NaiveDate, calendar: &WorkCalendar) -> Totals {
+        if calendar.is_full_day_leave(date, self) {
             return Totals::default();
         }
         let interval = self.login.zip(self.logout).map_or(0, |(from, to)| minutes_between(from, to));
         Totals {
             actual: interval - self.breaks + self.additions,
-            target: if date.weekday().number_from_monday() <= 5 { DAILY_TARGET } else { 0 },
+            target: if calendar.is_workday(date) {
+                (calendar.daily_target - self.leave_minutes.unwrap_or_default()).max(0)
+            } else { 0 },
             allocated: self.allocations.iter().map(|item| item.minutes).sum(),
         }
     }
 
-    pub fn status(&self, date: NaiveDate) -> &'static str {
-        if let Some(leave) = self.leave {
+    pub fn status(&self, date: NaiveDate, calendar: &WorkCalendar) -> &'static str {
+        if let Some(leave) = calendar.leave(date, self) {
             return leave.code();
         }
         if self.login.is_some() || self.additions > 0 {
             return if self.estimated_logout { "Estimated" } else { "Reported" };
         }
-        if date.weekday().number_from_monday() > 5 { "Weekend" } else { "Open" }
+        if calendar.is_workday(date) { "Open" }
+        else if date.weekday().number_from_monday() >= 6 { "Weekend" }
+        else { "Non-workday" }
     }
 }
 
@@ -115,9 +168,9 @@ impl Totals {
     pub fn allocation_variance(self) -> i32 { self.actual - self.allocated }
 }
 
-pub fn month_totals(entries: &[(NaiveDate, Entry)]) -> Totals {
+pub fn month_totals(entries: &[(NaiveDate, Entry)], calendar: &WorkCalendar) -> Totals {
     entries.iter().fold(Totals::default(), |mut month, (date, entry)| {
-        let day = entry.totals(*date);
+        let day = entry.totals(*date, calendar);
         month.actual += day.actual;
         month.target += day.target;
         month.allocated += day.allocated;
@@ -215,6 +268,45 @@ impl TrackedTime {
     }
 }
 
+pub fn tracked_project_minutes(
+    bounds: (DateTime<Utc>, DateTime<Utc>),
+    sessions: impl IntoIterator<Item = (usize, DateTime<Utc>, DateTime<Utc>)>,
+) -> Option<Vec<(usize, i32)>> {
+    const NANOS_PER_MINUTE: i64 = 60_000_000_000;
+    let mut intervals: Vec<_> = sessions.into_iter()
+        .map(|(project, start, end)| (start.max(bounds.0), end.min(bounds.1), project))
+        .filter(|(start, end, _)| start < end)
+        .collect();
+    intervals.sort_unstable();
+
+    let mut elapsed_by_project = BTreeMap::<usize, i64>::new();
+    let mut previous = None;
+    for (start, end, project) in intervals {
+        let effective_start = match previous {
+            Some((previous_end, previous_project)) if start < previous_end => {
+                if project != previous_project { return None; }
+                previous_end
+            }
+            _ => start,
+        };
+        if effective_start < end {
+            *elapsed_by_project.entry(project).or_default() += (end - effective_start).num_nanoseconds()?;
+            previous = Some((end, project));
+        }
+    }
+
+    // Assign leftover whole minutes to the largest fractional remainders.
+    // This keeps their sum equal to the day's rounded-down tracked time.
+    let remaining = elapsed_by_project.values().map(|nanos| nanos % NANOS_PER_MINUTE).sum::<i64>()
+        / NANOS_PER_MINUTE;
+    let mut ranked: Vec<_> = elapsed_by_project.into_iter().collect();
+    ranked.sort_unstable_by_key(|&(project, nanos)| (std::cmp::Reverse(nanos % NANOS_PER_MINUTE), project));
+    Some(ranked.into_iter().enumerate().filter_map(|(index, (project, nanos))| {
+        let minutes = (nanos / NANOS_PER_MINUTE) as i32 + i32::from((index as i64) < remaining);
+        (minutes > 0).then_some((project, minutes))
+    }).collect())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -225,7 +317,7 @@ mod tests {
         let mut entry = Entry { login: parse_time("10:10")?, logout: parse_time("19:20")?, breaks: 30, ..Entry::default() };
         entry.allocation_mut(1).minutes = 520;
         entry.validate()?;
-        let totals = entry.totals(date);
+        let totals = entry.totals(date, &WorkCalendar::default());
         assert_eq!((totals.actual, hours(totals.actual), signed_hours(totals.target_variance()), hours(totals.allocation_variance())),
             (520, "8.67".into(), "+0.67".into(), "0.00".into()));
         Ok(())
@@ -262,7 +354,7 @@ mod tests {
                 breaks: tracked.breaks, additions: tracked.additions, ..Entry::default()
             };
             entry.validate()?;
-            assert_eq!(entry.totals(date).actual, 60);
+            assert_eq!(entry.totals(date, &WorkCalendar::default()).actual, 60);
         }
         Ok(())
     }
@@ -276,6 +368,36 @@ mod tests {
         let tracked = TrackedTime::for_day(bounds, timezone, vec![(bounds.0 + hours(1), bounds.0 + hours(3))])
             .context("No tracked time")?;
         assert_eq!((tracked.minutes, tracked.breaks), (120, 60));
+        Ok(())
+    }
+
+    #[test]
+    fn tracked_project_minutes_reconcile_to_the_day_total() -> Result<()> {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).context("Invalid test date")?;
+        let bounds = reporting_day_bounds(date, chrono_tz::UTC)?;
+        let time = |seconds| bounds.0 + chrono::TimeDelta::seconds(seconds);
+        let sessions = [(2, time(0), time(100)), (3, time(110), time(190))];
+        let mut allocations = tracked_project_minutes(bounds, sessions).context("Unallocatable time")?;
+        allocations.sort_unstable();
+        assert_eq!(allocations, [(2, 2), (3, 1)]);
+        assert!(tracked_project_minutes(bounds, [(2, time(0), time(100)), (3, time(90), time(190))]).is_none());
+        Ok(())
+    }
+
+    #[test]
+    fn calendar_reduces_partial_leave_targets_and_hides_work_on_public_holidays() -> Result<()> {
+        let date = NaiveDate::from_ymd_opt(2026, 12, 2).context("Invalid test date")?;
+        let mut calendar = WorkCalendar { daily_target: 450, ..WorkCalendar::default() };
+        let entry = Entry {
+            login: parse_time("09:00")?, logout: parse_time("14:30")?,
+            leave: Some(Leave::Sick), leave_minutes: Some(120), ..Entry::default()
+        };
+        entry.validate()?;
+        let totals = entry.totals(date, &calendar);
+        assert_eq!((totals.actual, totals.target), (330, 330));
+        calendar.holidays.insert(date);
+        let totals = entry.totals(date, &calendar);
+        assert_eq!((totals.actual, totals.target, entry.status(date, &calendar)), (0, 0, "P"));
         Ok(())
     }
 }

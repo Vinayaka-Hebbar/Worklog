@@ -1,11 +1,13 @@
 use anyhow::{Context as _, Result};
 use chrono::Timelike as _;
-use gpui_kit::component::{WindowExt as _, scroll::ScrollableElement};
+use gpui_kit::component::{
+    WindowExt as _, checkbox::Checkbox, input::InputEvent, scroll::ScrollableElement,
+};
 
 use super::*;
 use crate::timesheet::{
     Allocation, TrackedTime, hours, month_totals, parse_time, reporting_day_bounds, signed_hours,
-    time_text,
+    time_text, tracked_project_minutes,
 };
 
 const GRID_HEADER_HEIGHT: Pixels = px(26.);
@@ -43,8 +45,7 @@ impl DayReview {
 pub(super) struct Editor {
     timing: [Entity<InputState>; 4],
     projects: Vec<AllocationFields>,
-    project: Choice,
-    _project_subscription: Subscription,
+    _minute_subscriptions: Vec<Subscription>,
     baseline: Vec<SharedString>,
     tracked_timing: bool,
 }
@@ -52,9 +53,18 @@ pub(super) struct Editor {
 struct AllocationFields {
     id: usize,
     name: String,
+    shown: bool,
     minutes: Entity<InputState>,
     activity: Entity<TextareaState>,
     others: Entity<TextareaState>,
+}
+
+#[derive(Clone)]
+struct TrackedAllocation {
+    project: usize,
+    name: String,
+    minutes: Option<i32>,
+    activity: Option<String>,
 }
 
 impl Editor {
@@ -69,23 +79,25 @@ impl Editor {
             input(&entry.breaks.to_string(), window, cx),
             input(&entry.additions.to_string(), window, cx),
         ];
-        let preferred = projects.iter().position(|project| entry.allocations.get(project.id).is_some_and(Allocation::is_filled)).unwrap_or(0);
-        let project = choice(project_choices(projects, None), window, cx);
-        project.update(cx, |state, cx| {
-            state.set_selected_index(Some(IndexPath { row: preferred, ..IndexPath::default() }), window, cx);
-        });
-        let project_subscription = cx.subscribe(&project, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| cx.notify());
         let empty = Allocation::default();
-        let projects = projects.iter().map(|project| {
+        let projects: Vec<_> = projects.iter().map(|project| {
             let allocation = entry.allocations.get(project.id).unwrap_or(&empty);
             AllocationFields {
                 id: project.id, name: project.name.clone(),
+                shown: allocation.is_filled(),
                 minutes: input(&allocation.minutes.to_string(), window, cx),
                 activity: textarea(&allocation.activity, window, cx),
                 others: textarea(&allocation.others, window, cx),
             }
         }).collect();
-        let mut editor = Self { timing, projects, project, _project_subscription: project_subscription, baseline: vec![], tracked_timing: false };
+        let minute_subscriptions = timing.iter().chain(projects.iter().map(|fields| &fields.minutes))
+            .map(|input| cx.subscribe(input, |_, _, event: &InputEvent, cx| {
+                if matches!(event, InputEvent::Change) {
+                    cx.notify();
+                }
+            }))
+            .collect();
+        let mut editor = Self { timing, projects, _minute_subscriptions: minute_subscriptions, baseline: vec![], tracked_timing: false };
         editor.baseline = editor.values(cx);
         editor
     }
@@ -117,6 +129,39 @@ impl Editor {
         entry.validate()?;
         Ok(entry)
     }
+
+    fn tracked_allocations(
+        &self,
+        project_minutes: Vec<(usize, i32)>,
+        sessions: &[Punch],
+        tracked_minutes: i32,
+        cx: &App,
+    ) -> Result<Vec<TrackedAllocation>> {
+        let mut changes = Vec::new();
+        let mut total = 0_i64;
+        for fields in &self.projects {
+            let current_minutes = integer(&fields.minutes, &fields.name, cx)?;
+            let minutes = project_minutes.iter().find(|(project, _)| *project == fields.id)
+                .and_then(|(_, minutes)| (current_minutes == 0).then_some(*minutes));
+            anyhow::ensure!(current_minutes >= 0, "Use nonnegative allocation minutes.");
+            total += i64::from(minutes.unwrap_or(current_minutes));
+            let activity = if fields.activity.read(cx).value().trim().is_empty() {
+                let titles: std::collections::BTreeSet<_> = sessions.iter()
+                    .filter(|session| session.project == fields.id)
+                    .filter_map(|session| session.task_title.as_deref())
+                    .filter(|title| !title.trim().is_empty())
+                    .collect();
+                (!titles.is_empty()).then(|| titles.into_iter().collect::<Vec<_>>().join("\n"))
+            } else {
+                None
+            };
+            if minutes.is_some() || activity.is_some() {
+                changes.push(TrackedAllocation { project: fields.id, name: fields.name.clone(), minutes, activity });
+            }
+        }
+        anyhow::ensure!(total <= i64::from(tracked_minutes), "Existing allocations and tracked project minutes exceed the tracked total.");
+        Ok(changes)
+    }
 }
 
 fn integer(field: &Entity<InputState>, label: &str, cx: &App) -> Result<i32> {
@@ -125,7 +170,7 @@ fn integer(field: &Entity<InputState>, label: &str, cx: &App) -> Result<i32> {
     value.trim().parse().with_context(|| format!("{label} needs a whole number of minutes."))
 }
 
-fn time_entry_field(
+pub(super) fn time_entry_field(
     label: &'static str,
     input: &Entity<InputState>,
     timezone: chrono_tz::Tz,
@@ -178,7 +223,7 @@ impl Desktop {
 
     fn save_entry(&mut self, _: &mut Window, cx: &mut Context<Self>) {
         let existing = self.selected_entry();
-        if existing.leave.is_some() {
+        if self.profile.calendar.is_full_day_leave(self.selected, &existing) {
             self.report(Err(anyhow::anyhow!("Remove leave before editing this day.")), "", cx);
             return;
         }
@@ -196,11 +241,20 @@ impl Desktop {
         let date = self.selected;
         let timezone = self.profile.timezone;
         let tracked = reporting_day_bounds(date, timezone).and_then(|bounds| {
-            let sessions = self.store.closed_punches_between(bounds.0, bounds.1)?;
-            TrackedTime::for_day(bounds, timezone, sessions)
-                .context("No completed punch sessions total a full minute on this day.")
+            let sessions: Vec<_> = self.store.closed_punches_between(bounds.0, bounds.1)?.into_iter()
+                .filter(|session| session.end.is_some_and(|end| session.start.max(bounds.0) < end.min(bounds.1)))
+                .collect();
+            let intervals = sessions.iter().filter_map(|session| session.end.map(|end| (session.start, end)));
+            let tracked = TrackedTime::for_day(bounds, timezone, intervals.collect())
+                .context("No completed punch sessions total a full minute on this day.")?;
+            let project_intervals = sessions.iter()
+                .filter_map(|session| session.end.map(|end| (session.project, session.start, end)));
+            let allocations = tracked_project_minutes(bounds, project_intervals)
+                .context("Overlapping punches for different projects need manual allocation.")
+                .and_then(|minutes| self.editor.tracked_allocations(minutes, &sessions, tracked.minutes, cx));
+            Ok((tracked, allocations))
         });
-        let tracked = match tracked {
+        let (tracked, allocations) = match tracked {
             Ok(tracked) => tracked,
             Err(error) => {
                 self.report(Err(error), "", cx);
@@ -213,6 +267,11 @@ impl Desktop {
             time_text(Some(tracked.login)), time_text(Some(tracked.logout)),
             tracked.breaks.to_string(), tracked.additions.to_string(),
         ];
+        let (allocations, allocation_error) = match allocations {
+            Ok(allocations) => (allocations, None),
+            Err(error) => (Vec::new(), Some(error.to_string())),
+        };
+        let apply_allocations = cx.new(|_| false);
         let view = cx.entity().downgrade();
         window.open_dialog(cx, move |dialog, _, cx| {
             let labels = ["Login", "Logout", "Break (min)", "Additional (min)"];
@@ -222,8 +281,16 @@ impl Desktop {
                     .child(div().w_20().font_semibold().child(new.clone()))
             });
             let (fields, after, view) = (fields.clone(), after.clone(), view.clone());
-            dialog.title(format!("Tracked time · {}", date.format("%d %B"))).width(px(440.))
-                .child(v_flex().gap_3()
+            let allocation_rows = allocations.iter().map(|allocation| {
+                v_flex().gap_1()
+                    .child(div().font_semibold().child(allocation.name.clone()))
+                    .when_some(allocation.minutes, |row, minutes| row.child(format!("{minutes} min")))
+                    .when_some(allocation.activity.clone(), |row, activity| row.child(div().whitespace_normal().child(activity)))
+            });
+            let (selection, apply_allocations, allocations) =
+                (apply_allocations.clone(), apply_allocations.clone(), allocations.clone());
+            dialog.title(format!("Tracked time · {}", date.format("%d %B"))).width(px(460.))
+                .child(v_flex().id("tracked-time-preview").max_h(px(360.)).overflow_y_scrollbar().gap_3()
                     .child(format!("{} min tracked across {} completed sessions", tracked.minutes, tracked.sessions))
                     .child(v_flex().gap_2()
                         .child(h_flex().gap_2().text_xs().text_color(cx.theme().muted_foreground)
@@ -231,15 +298,37 @@ impl Desktop {
                             .child(div().w_20().child("Current"))
                             .child(div().w_20().child("From punches")))
                         .children(cells))
+                    .when_some(allocation_error.clone(), |body, error| body.child(div().text_sm().child(error)))
+                    .when(!allocations.is_empty(), |body| body
+                        .child(Checkbox::new("apply-tracked-allocations")
+                            .label("Fill empty project fields from punches")
+                            .checked(*selection.read(cx))
+                            .on_click(move |checked, window, cx| {
+                                selection.update(cx, |enabled, _| *enabled = *checked);
+                                window.refresh();
+                            }))
+                        .child(v_flex().gap_2().text_sm().children(allocation_rows)))
                     .child(div().text_sm().child("Use these values to replace the timing fields. Save the entry to report the time.")))
                 .footer(super::modules::confirm_footer("Use tracked time"))
                 .on_ok(move |_, window, cx| {
                     view.update(cx, |this, cx| {
-                        if this.selected != date || this.selected_entry().leave.is_some() {
+                        if this.selected != date || this.profile.calendar.is_full_day_leave(date, &this.selected_entry()) {
                             return false;
                         }
                         for (field, value) in fields.iter().zip(&after) {
                             field.update(cx, |state, cx| state.set_value(value.clone(), window, cx));
+                        }
+                        if *apply_allocations.read(cx) {
+                            for allocation in &allocations {
+                                let Some(fields) = this.editor.projects.iter_mut().find(|fields| fields.id == allocation.project) else { continue; };
+                                if let Some(minutes) = allocation.minutes {
+                                    fields.minutes.update(cx, |state, cx| state.set_value(minutes.to_string(), window, cx));
+                                }
+                                if let Some(activity) = &allocation.activity {
+                                    fields.activity.update(cx, |state, cx| state.set_value(activity.clone(), window, cx));
+                                }
+                                fields.shown = true;
+                            }
                         }
                         this.editor.tracked_timing = true;
                         this.report(Ok(()), "Tracked time filled. Save the entry to report it.", cx)
@@ -252,24 +341,26 @@ impl Desktop {
         let status = selected_index(&self.status_filter, cx);
         let project = selected_index(&self.project_filter, cx).checked_sub(1).and_then(|index| self.projects.get(index)).map(|project| project.id);
         self.days.iter().filter(move |(date, entry)| {
+            let calendar = &self.profile.calendar;
+            let on_leave = calendar.leave(*date, entry).is_some();
             let matches_status = match status {
-                1 => date.weekday().number_from_monday() <= 5 && entry.leave.is_none(),
-                2 => entry.leave.is_some(),
+                1 => calendar.is_workday(*date) && !calendar.is_full_day_leave(*date, entry),
+                2 => on_leave,
                 3 => self.day_review(*date, entry).is_some(),
                 _ => true,
             };
-            matches_status && project.is_none_or(|id| entry.leave.is_none() && entry.allocations.get(id).is_some_and(Allocation::is_filled))
+            matches_status && project.is_none_or(|id| !calendar.is_full_day_leave(*date, entry) && entry.allocations.get(id).is_some_and(Allocation::is_filled))
         })
     }
 
     fn day_review(&self, date: NaiveDate, entry: &Entry) -> Option<DayReview> {
-        if entry.leave.is_some() {
+        if self.profile.calendar.is_full_day_leave(date, entry) {
             return None;
         }
         if self.drafts.iter().any(|draft| draft.draft.work_date == date) {
             return Some(DayReview::Draft);
         }
-        match entry.totals(date).allocation_variance().cmp(&0) {
+        match entry.totals(date, &self.profile.calendar).allocation_variance().cmp(&0) {
             std::cmp::Ordering::Greater => Some(DayReview::Unallocated),
             std::cmp::Ordering::Less => Some(DayReview::Overallocated),
             std::cmp::Ordering::Equal if entry.estimated_logout => Some(DayReview::Estimated),
@@ -291,9 +382,9 @@ impl Desktop {
     }
 
     pub(super) fn timesheet(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
-        let totals = month_totals(&self.days);
+        let totals = month_totals(&self.days, &self.profile.calendar);
         let unallocated: i64 = self.days.iter()
-            .map(|(date, entry)| i64::from(entry.totals(*date).allocation_variance().max(0)))
+            .map(|(date, entry)| i64::from(entry.totals(*date, &self.profile.calendar).allocation_variance().max(0)))
             .sum();
         let metrics = [
             ("Actual hours", hours(totals.actual)),
@@ -374,11 +465,13 @@ impl Desktop {
     fn table_row(&self, entry: Option<&(NaiveDate, Entry)>, cx: &mut Context<Self>) -> AnyElement {
         let review = entry.and_then(|(date, entry)| self.day_review(*date, entry));
         let review_icon = review.map(|review| review.appearance(cx));
-        let leave = entry.and_then(|(_, entry)| entry.leave);
+        let calendar = &self.profile.calendar;
+        let leave = entry.and_then(|(date, entry)| calendar.leave(*date, entry));
+        let full_leave = entry.is_some_and(|(date, entry)| calendar.is_full_day_leave(*date, entry));
         let mut labels = match entry {
             Some((date, entry)) => {
-                let totals = entry.totals(*date);
-                let show_times = entry.leave.is_none();
+                let totals = entry.totals(*date, calendar);
+                let show_times = !full_leave;
                 let projects = if show_times { self.projects.iter()
                     .filter(|project| entry.allocations.get(project.id).is_some_and(Allocation::is_filled))
                     .map(|project| project.name.as_str()).collect::<Vec<_>>().join(", ")
@@ -395,9 +488,9 @@ impl Desktop {
         if self.detail_columns {
             match entry {
                 Some((date, entry)) => {
-                    labels.push(if entry.leave.is_none() { entry.breaks.to_string() } else { String::new() });
-                    labels.push(signed_hours(entry.totals(*date).target_variance()));
-                    labels.push(if entry.leave.is_none() {
+                    labels.push(if !full_leave { entry.breaks.to_string() } else { String::new() });
+                    labels.push(signed_hours(entry.totals(*date, calendar).target_variance()));
+                    labels.push(if !full_leave {
                         entry.allocations.iter().map(|item| item.activity.as_str()).filter(|value| !value.is_empty()).collect::<Vec<_>>().join(" · ")
                     } else { String::new() });
                 }
@@ -430,7 +523,7 @@ impl Desktop {
             let focus = self.grid_focus.clone();
             let highlight = review_icon.map(|(_, color)| color.opacity(0.13));
             row.id(("date", i64::from(date.num_days_from_ce()) as usize))
-                .when(date != self.selected && entry.is_some_and(|(_, day)| day.leave.is_some() || date.weekday().number_from_monday() > 5),
+                .when(date != self.selected && (leave.is_some() || !calendar.is_workday(date)),
                     |row| row.bg(cx.theme().table_even).text_color(cx.theme().muted_foreground))
                 .when(date == self.selected, |row| row.bg(cx.theme().table_active)
                     .child(div().absolute().left_0().top_0().bottom_0().w(px(2.)).bg(cx.theme().table_active_border)))
@@ -453,12 +546,7 @@ impl Desktop {
     fn inspector(&self, window: &Window, cx: &mut Context<Self>) -> impl IntoElement {
         let width = if self.workspace_width(window) <= px(912.) { 264. } else { 320. };
         let entry = self.selected_entry();
-        let selection = self.editor.projects.get(selected_index(&self.editor.project, cx));
-        let tag = if entry.leave.is_some() {
-            entry.status(self.selected).to_owned()
-        } else {
-            selection.map_or_else(|| entry.status(self.selected).to_owned(), |fields| fields.name.clone())
-        };
+        let tag = entry.status(self.selected, &self.profile.calendar);
         v_flex().w(px(width)).h_full().flex_shrink_0().bg(cx.theme().secondary).border_l_1().border_color(cx.theme().border)
             .child(h_flex().h(px(46.)).flex_shrink_0().justify_between().px_3().border_b_1().border_color(cx.theme().border)
                 .child(div().text_size(px(13.)).font_semibold().child(self.selected.format("%a %d %B").to_string()))
@@ -473,13 +561,17 @@ impl Desktop {
 
     fn inspector_body(&self, cx: &mut Context<Self>) -> AnyElement {
         let entry = self.selected_entry();
-        if let Some(leave) = entry.leave {
+        if let Some(leave) = self.profile.calendar.leave(self.selected, &entry)
+            && self.profile.calendar.is_full_day_leave(self.selected, &entry) {
             return div().child(format!("Leave · {}", leave.code())).into_any_element();
         }
         let inputs = &self.editor.timing;
-        let totals = self.editor.read(&entry, cx).unwrap_or_else(|_| entry.clone()).totals(self.selected);
-        let fields = self.editor.projects.get(selected_index(&self.editor.project, cx));
+        let totals = self.editor.read(&entry, cx).unwrap_or_else(|_| entry.clone()).totals(self.selected, &self.profile.calendar);
+        let variance = totals.allocation_variance();
         v_flex().gap_2()
+            .when_some(entry.leave_minutes, |body, minutes| body.child(
+                div().text_xs().text_color(cx.theme().muted_foreground).child(format!("Partial leave · {minutes} min")),
+            ))
             .when_some(self.day_review(self.selected, &entry), |body, review| {
                 let (icon, color) = review.appearance(cx);
                 body.child(h_flex().gap_2().text_xs()
@@ -497,27 +589,88 @@ impl Desktop {
             .child(h_flex().py_2().justify_between().text_xs()
                 .child(div().font_semibold().child(format!("Actual {} h", hours(totals.actual))))
                 .child(div().text_color(cx.theme().muted_foreground).child(format!("Target {} h", hours(totals.target)))))
-            .when_some(fields, |body, fields| body.child(
-                v_flex().gap_2().border_t_1().border_color(cx.theme().border).pt_2()
-                    .child(h_flex().gap_2()
-                        .child(div().flex_1().min_w_0().child(field("Project", select(&self.editor.project))))
-                        .child(div().flex_1().min_w_0().child(entry_field("Allocated minutes", &fields.minutes))))
-                    .child(field("Activity description", Textarea::new(&fields.activity).small()))
-                    .child(field("Others", Textarea::new(&fields.others).small()))
-            ))
+            .child(v_flex().gap_2().border_t_1().border_color(cx.theme().border).pt_2()
+                .child(h_flex().gap_2().flex_wrap().justify_between()
+                    .child(div().text_sm().font_semibold().child("Project allocations"))
+                    .when(self.editor.projects.iter().any(|fields| !fields.shown), |row| {
+                        row.child(command_button("add-allocation").icon(IconName::Plus).label("Add project…")
+                            .on_click(cx.listener(|view, _, window, cx| view.add_allocation(window, cx))))
+                    }))
+                .child(h_flex().flex_wrap().gap_2().text_xs().text_color(cx.theme().muted_foreground)
+                    .child(format!("{} h allocated", hours(totals.allocated)))
+                    .when(variance != 0, |row| row.child(format!(
+                        "{} h {}", hours(variance.abs()), if variance > 0 { "remaining" } else { "overallocated" }
+                    ))))
+                .when(!self.editor.projects.iter().any(|fields| fields.shown), |section| {
+                    section.child(div().text_xs().text_color(cx.theme().muted_foreground).child("No project allocations for this day."))
+                })
+                .children(self.editor.projects.iter().filter(|fields| fields.shown).map(|fields| {
+                    let id = fields.id;
+                    v_flex().gap_2().p_2().rounded(CONTROL_RADIUS).bg(cx.theme().background)
+                        .border_1().border_color(cx.theme().border)
+                        .child(h_flex().gap_2().justify_between()
+                            .child(div().flex_1().min_w_0().truncate().text_sm().font_semibold().child(fields.name.clone()))
+                            .child(command_button(("remove-allocation", id)).ghost().label("Remove")
+                                .accessibility_label(format!("Remove {} from this day", fields.name))
+                                .on_click(cx.listener(move |view, _, window, cx| view.remove_allocation(id, window, cx)))))
+                        .child(h_flex().items_end().gap_2()
+                            .child(div().flex_1().min_w_0().child(entry_field("Allocated minutes", &fields.minutes)))
+                            .child(command_button(("match-actual", id)).label("Use remaining")
+                                .on_click(cx.listener(move |view, _, window, cx| view.match_actual(id, window, cx)))))
+                        .child(field("Activity description", Textarea::new(&fields.activity).small()))
+                        .child(field("Others", Textarea::new(&fields.others).small()))
+                })))
             .into_any_element()
+    }
+
+    fn add_allocation(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let projects: Vec<_> = self.editor.projects.iter()
+            .filter(|fields| !fields.shown)
+            .map(|fields| (fields.id, fields.name.clone()))
+            .collect();
+        if projects.is_empty() {
+            return;
+        }
+        let selection = choice(projects.iter().map(|(_, name)| name.clone()).collect(), window, cx);
+        let date = self.selected;
+        let view = cx.entity().downgrade();
+        window.open_dialog(cx, move |dialog, _, _| {
+            let (projects, selection, view) = (projects.clone(), selection.clone(), view.clone());
+            dialog.title("Add project to day").width(px(360.))
+                .child(field("Project", select(&selection).accessibility_label("Project to allocate")))
+                .footer(super::modules::confirm_footer("Add project"))
+                .on_ok(move |_, window, cx| {
+                    let Some((id, _)) = projects.get(selected_index(&selection, cx)) else { return false; };
+                    view.update(cx, |view, cx| {
+                        if view.selected != date || view.profile.calendar.is_full_day_leave(date, &view.selected_entry()) { return false; }
+                        let Some(fields) = view.editor.projects.iter_mut().find(|fields| fields.id == *id) else { return false; };
+                        fields.shown = true;
+                        let focus = fields.minutes.read(cx).focus_handle(cx);
+                        window.defer(cx, move |window, cx| focus.focus(window, cx));
+                        cx.notify();
+                        true
+                    }).unwrap_or(false)
+                })
+        });
+    }
+
+    fn remove_allocation(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.editor.projects.iter_mut().find(|fields| fields.id == project) else { return; };
+        fields.shown = false;
+        fields.minutes.update(cx, |state, cx| state.set_value("0", window, cx));
+        fields.activity.update(cx, |state, cx| state.set_value("", window, cx));
+        fields.others.update(cx, |state, cx| state.set_value("", window, cx));
+        self.report(Ok(()), "Project allocation removed from the editor. Save the entry to apply it.", cx);
     }
 
     fn inspector_actions(&self, in_dialog: bool, cx: &mut Context<Self>) -> impl IntoElement {
         use gpui_kit::component::WindowExt as _;
 
-        let leaving = self.selected_entry().leave.is_some();
-        let actions = h_flex().gap_2().when(in_dialog, |row| row.justify_end())
-            .when(!leaving, |row| row
-                .when(!self.editor.projects.is_empty(), |row| row.child(
-                    command_button("match-actual").label("Match actual")
-                        .on_click(cx.listener(|this, _, window, cx| this.match_actual(window, cx))),
-                ))
+        let entry = self.selected_entry();
+        let calendar = &self.profile.calendar;
+        let full_leave = calendar.is_full_day_leave(self.selected, &entry);
+        let actions = h_flex().gap_2().flex_wrap().when(in_dialog, |row| row.justify_end())
+            .when(!full_leave, |row| row
                 .child(command_button("revert-day").label("Revert")
                     .on_click(cx.listener(|this, _, window, cx| {
                         this.load_editor(window, cx);
@@ -528,10 +681,12 @@ impl Desktop {
                         this.save_entry(window, cx);
                         if in_dialog && !this.failed { window.close_dialog(cx); }
                     }))))
-            .when(leaving, |row| row.child(command_button("remove-leave").label("Remove leave")
+            .when(entry.leave.is_some() && !calendar.holidays.contains(&self.selected), |row| row.child(command_button("remove-leave").label("Remove leave")
                 .on_click(cx.listener(move |this, _, window, cx| {
+                    if !this.can_switch_day(cx) { return; }
                     let mut entry = this.selected_entry();
                     entry.leave = None;
+                    entry.leave_minutes = None;
                     let result = this.store.save_entry(this.selected, &entry).and_then(|()| this.reload(cx));
                     if this.report(result, "Leave removed.", cx) { this.load_editor(window, cx); }
                 }))));
@@ -541,11 +696,10 @@ impl Desktop {
             .child(actions)
     }
 
-    fn match_actual(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let active = selected_index(&self.editor.project, cx);
-        let Some(fields) = self.editor.projects.get(active) else { return; };
+    fn match_actual(&mut self, project: usize, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(fields) = self.editor.projects.iter().find(|fields| fields.id == project) else { return; };
         let result = self.editor.read(&self.selected_entry(), cx).map(|entry| {
-            let totals = entry.totals(self.selected);
+            let totals = entry.totals(self.selected, &self.profile.calendar);
             let current = entry.allocations.get(fields.id).map_or(0, |value| value.minutes);
             let remaining = (totals.allocation_variance() + current).max(0);
             fields.minutes.update(cx, |state, cx| state.set_value(remaining.to_string(), window, cx));
@@ -558,9 +712,11 @@ impl Desktop {
         self.report(Ok(()), "", cx);
         let view = cx.entity();
         let title = self.selected.format("%A, %d %B").to_string();
-        window.open_dialog(cx, move |dialog, _, cx| {
+        window.open_dialog(cx, move |dialog, window, cx| {
+            let body_height = window.viewport_size().height * 0.6;
             let (body, actions) = view.update(cx, |this, cx| {
-                let body = div().id("narrow-day-inspector").key_context("WorklogTimesheet").pr_2()
+                let body = div().id("narrow-day-inspector").key_context("WorklogTimesheet")
+                    .pr_2().max_h(body_height).overflow_y_scrollbar()
                     .on_action(cx.listener(|this, _: &SaveEntry, window, cx| {
                         this.save_entry(window, cx);
                         if !this.failed { window.close_dialog(cx); }

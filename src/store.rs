@@ -6,7 +6,7 @@ use chrono_tz::Tz;
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 
-use crate::{evidence::{Draft, Repository}, swipes::SwipeDay, timesheet::{Entry, Project}};
+use crate::{evidence::{Draft, Repository}, swipes::SwipeDay, timesheet::{Entry, Project, WorkCalendar}};
 
 pub struct Store(Connection);
 
@@ -17,6 +17,8 @@ pub struct Profile {
     pub theme: ThemePreference,
     #[serde(default)]
     pub sidebar_collapsed: bool,
+    #[serde(default)]
+    pub calendar: WorkCalendar,
 }
 
 impl Default for Profile {
@@ -25,6 +27,7 @@ impl Default for Profile {
             timezone: chrono_tz::Asia::Kolkata,
             theme: ThemePreference::System,
             sidebar_collapsed: false,
+            calendar: WorkCalendar::default(),
         }
     }
 }
@@ -68,10 +71,17 @@ pub struct Todo {
 
 #[derive(Clone, Debug)]
 pub struct Punch {
+    pub id: i64,
     pub project: usize,
     pub task_title: Option<String>,
     pub start: DateTime<Utc>,
     pub end: Option<DateTime<Utc>>,
+}
+
+pub struct PunchCorrection {
+    pub before: [DateTime<Utc>; 2],
+    pub after: [DateTime<Utc>; 2],
+    pub changed: DateTime<Utc>,
 }
 
 #[derive(Clone, Debug)]
@@ -89,7 +99,7 @@ impl Store {
         db.0.busy_timeout(Duration::from_secs(2))?;
         db.0.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let version: i32 = db.0.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 3, "This database requires a newer release of Worklog.");
+        ensure!(version <= 4, "This database requires a newer release of Worklog.");
         if version == 0 {
             let tx = db.0.unchecked_transaction()?;
             tx.execute_batch("
@@ -139,6 +149,21 @@ impl Store {
                 INSERT OR IGNORE INTO projects(id, name)
                 SELECT id, 'Imported project ' || (id + 1) FROM legacy_ids WHERE id IN (0, 1);
                 PRAGMA user_version = 3;
+                COMMIT;
+            ")?;
+        }
+        if version < 4 {
+            db.0.execute_batch("
+                BEGIN IMMEDIATE;
+                CREATE TABLE IF NOT EXISTS punch_corrections (
+                    id INTEGER PRIMARY KEY,
+                    punch_id INTEGER NOT NULL REFERENCES punches(id),
+                    previous_start TEXT NOT NULL, previous_end TEXT NOT NULL,
+                    new_start TEXT NOT NULL, new_end TEXT NOT NULL,
+                    changed TEXT NOT NULL
+                );
+                CREATE INDEX IF NOT EXISTS punch_corrections_by_punch ON punch_corrections(punch_id, id);
+                PRAGMA user_version = 4;
                 COMMIT;
             ")?;
         }
@@ -220,12 +245,13 @@ impl Store {
 
     pub fn import_swipes(&mut self, days: &[SwipeDay]) -> Result<usize> {
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let calendar = read_profile(&tx)?.calendar;
         let mut count = 0;
         for day in days {
             let Some(entry) = &day.entry else { continue };
             let existing: Option<String> = tx.query_row("SELECT data FROM entries WHERE date=?", [day.date.to_string()], |row| row.get(0)).optional()?;
             let mut existing: Entry = existing.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default();
-            if existing.login.is_some() || existing.logout.is_some() || existing.leave.is_some() || existing.additions > 0 { continue; }
+            if existing.login.is_some() || existing.logout.is_some() || calendar.is_full_day_leave(day.date, &existing) || existing.additions > 0 { continue; }
             existing.login = entry.login;
             existing.logout = entry.logout;
             existing.breaks = entry.breaks;
@@ -306,7 +332,8 @@ impl Store {
         let draft: Draft = serde_json::from_str(&data)?;
         let existing: Option<String> = tx.query_row("SELECT data FROM entries WHERE date=?", [draft.work_date.to_string()], |row| row.get(0)).optional()?;
         let mut entry: Entry = existing.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default();
-        ensure!(entry.leave.is_none(), "Remove leave before applying an activity to this day.");
+        ensure!(!read_profile(&tx)?.calendar.is_full_day_leave(draft.work_date, &entry),
+            "Remove leave before applying an activity to this day.");
         let allocation = entry.allocation_mut(draft.project);
         if allocation.activity.trim().is_empty() {
             allocation.activity = activity.trim().to_owned();
@@ -321,8 +348,7 @@ impl Store {
     }
 
     pub fn profile(&self) -> Result<Profile> {
-        let data: Option<String> = self.0.query_row("SELECT data FROM settings WHERE key='profile'", [], |row| row.get(0)).optional()?;
-        Ok(data.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default())
+        read_profile(&self.0)
     }
 
     pub fn save_profile(&self, profile: &Profile) -> Result<()> {
@@ -375,26 +401,65 @@ impl Store {
         &self,
         start: DateTime<Utc>,
         end: DateTime<Utc>,
-    ) -> Result<Vec<(DateTime<Utc>, DateTime<Utc>)>> {
+    ) -> Result<Vec<Punch>> {
         let mut query = self.0.prepare(
-            "SELECT start, end FROM punches
+            "SELECT id, project, task_title, start, end FROM punches
              WHERE julianday(start) <= julianday(?2) AND julianday(end) >= julianday(?1)",
         )?;
-        let rows = query.query_map([start.to_rfc3339(), end.to_rfc3339()], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        rows.map(|row| {
-            let (start, end) = row?;
-            Ok((start.parse()?, end.parse()?))
-        }).collect()
+        read_punches(&mut query, [start.to_rfc3339(), end.to_rfc3339()])
     }
 
     pub fn punches(&self) -> Result<Vec<Punch>> {
-        let mut query = self.0.prepare("SELECT project,task_title,start,end FROM punches ORDER BY id DESC LIMIT 100")?;
-        let rows = query.query_map([], |row| Ok((row.get::<_, u16>(0)?, row.get(1)?, row.get::<_, String>(2)?, row.get::<_, Option<String>>(3)?)))?;
+        let mut query = self.0.prepare("SELECT id,project,task_title,start,end FROM punches ORDER BY id DESC LIMIT 100")?;
+        read_punches(&mut query, [])
+    }
+
+    pub fn correct_punch(&mut self, punch: &Punch, start: DateTime<Utc>, end: DateTime<Utc>) -> Result<()> {
+        let old_end = punch.end.context("Punch out before editing this session.")?;
+        let now = Utc::now();
+        ensure!(start < end && end <= now, "Use a start before the end and keep both times in the past.");
+        if [punch.start, old_end] == [start, end] { return Ok(()); }
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let old_start = punch.start.to_rfc3339();
+        let old_end = old_end.to_rfc3339();
+        let start = start.to_rfc3339();
+        let end = end.to_rfc3339();
+        let overlap: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM punches WHERE id <> ?1
+             AND julianday(start) < julianday(?3)
+             AND (end IS NULL OR julianday(end) > julianday(?2)))",
+            params![punch.id, start, end], |row| row.get(0),
+        )?;
+        ensure!(!overlap, "The corrected time overlaps another punch session.");
+        let updated = tx.execute(
+            "UPDATE punches SET start=?1, end=?2 WHERE id=?3 AND start=?4 AND end=?5",
+            params![start, end, punch.id, old_start, old_end],
+        )?;
+        ensure!(updated == 1, "The session changed. Reopen it to review the latest times.");
+        tx.execute(
+            "INSERT INTO punch_corrections(punch_id, previous_start, previous_end, new_start, new_end, changed)
+             VALUES (?,?,?,?,?,?)",
+            params![punch.id, old_start, old_end, start, end, now.to_rfc3339()],
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    pub fn punch_corrections(&self, id: i64) -> Result<Vec<PunchCorrection>> {
+        let mut query = self.0.prepare(
+            "SELECT previous_start, previous_end, new_start, new_end, changed
+             FROM punch_corrections WHERE punch_id=? ORDER BY id DESC",
+        )?;
+        let rows = query.query_map([id], |row| {
+            Ok([row.get::<_, String>(0)?, row.get(1)?, row.get(2)?, row.get(3)?, row.get(4)?])
+        })?;
         rows.map(|row| {
-            let (project, task_title, start, end) = row?;
-            Ok(Punch { project: usize::from(project), task_title, start: start.parse()?, end: end.map(|value| value.parse()).transpose()? })
+            let [old_start, old_end, start, end, changed] = row?;
+            Ok(PunchCorrection {
+                before: [old_start.parse()?, old_end.parse()?],
+                after: [start.parse()?, end.parse()?],
+                changed: changed.parse()?,
+            })
         }).collect()
     }
 
@@ -403,6 +468,16 @@ impl Store {
         let rows = query.query_map([], |row| row.get::<_, String>(0))?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
+}
+
+fn read_punches(query: &mut rusqlite::Statement<'_>, parameters: impl rusqlite::Params) -> Result<Vec<Punch>> {
+    let rows = query.query_map(parameters, |row| {
+        Ok((row.get(0)?, row.get::<_, u16>(1)?, row.get(2)?, row.get::<_, String>(3)?, row.get::<_, Option<String>>(4)?))
+    })?;
+    rows.map(|row| {
+        let (id, project, task_title, start, end) = row?;
+        Ok(Punch { id, project: usize::from(project), task_title, start: start.parse()?, end: end.map(|value| value.parse()).transpose()? })
+    }).collect()
 }
 
 fn read_projects(db: &Connection) -> Result<Vec<Project>> {
@@ -417,6 +492,11 @@ fn write_profile(db: &Connection, profile: &Profile) -> Result<()> {
     db.execute("INSERT INTO settings(key,data) VALUES ('profile',?) ON CONFLICT(key) DO UPDATE SET data=excluded.data",
         [serde_json::to_string(profile)?])?;
     Ok(())
+}
+
+fn read_profile(db: &Connection) -> Result<Profile> {
+    let data: Option<String> = db.query_row("SELECT data FROM settings WHERE key='profile'", [], |row| row.get(0)).optional()?;
+    Ok(data.map(|data| serde_json::from_str(&data)).transpose()?.unwrap_or_default())
 }
 
 fn write_todo(db: &Connection, todo: &Todo) -> Result<()> {
@@ -506,6 +586,22 @@ mod tests {
         let projects = store.save_settings(&profile, &[(Some(first), "Release".into()), (Some(second), "Common".into())])?;
         assert_eq!(projects.into_iter().map(|project| (project.id, project.name)).collect::<Vec<_>>(),
             [(first, "Release".into()), (second, "Common".into())]);
+        Ok(())
+    }
+    #[test]
+    fn punch_correction_updates_the_session_and_records_the_original() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let start: DateTime<Utc> = "2020-01-01T09:00:00+00:00".parse()?;
+        let end = start + chrono::TimeDelta::hours(1);
+        store.0.execute("INSERT INTO punches (project,start,end) VALUES (2,?,?)", [start.to_rfc3339(), end.to_rfc3339()])?;
+        let punch = store.punches()?.remove(0);
+        let corrected_end = end + chrono::TimeDelta::minutes(15);
+        store.correct_punch(&punch, start, corrected_end)?;
+        let history = store.punch_corrections(punch.id)?;
+        assert_eq!(store.punches()?[0].end, Some(corrected_end));
+        assert_eq!(history[0].before, [start, end]);
+        assert_eq!(history[0].after, [start, corrected_end]);
+        assert!(store.correct_punch(&punch, start, end + chrono::TimeDelta::minutes(30)).is_err());
         Ok(())
     }
 }

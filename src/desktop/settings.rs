@@ -1,11 +1,15 @@
 use anyhow::{Context as _, Result, ensure};
 use gpui_kit::component::{
     button::ButtonGroup,
+    checkbox::Checkbox,
     input::InputEvent,
     tab::{Tab, TabBar},
 };
 
 use super::*;
+use crate::timesheet::WorkCalendar;
+
+const DAYS: [&str; 7] = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
 
 struct ProjectField {
     id: Option<usize>,
@@ -38,10 +42,14 @@ struct SettingsWindow {
     saved: Profile,
     theme: ThemePreference,
     timezone: Entity<InputState>,
+    calendar: WorkCalendar,
+    calendar_target: Entity<InputState>,
+    calendar_break: Entity<InputState>,
+    calendar_holidays: Entity<InputState>,
     projects: Vec<ProjectField>,
     next_project_key: usize,
     feedback: Option<(bool, String)>,
-    _timezone_changes: Subscription,
+    _input_changes: Vec<Subscription>,
 }
 
 impl Desktop {
@@ -95,14 +103,20 @@ impl SettingsWindow {
         let focus = cx.focus_handle();
         focus.focus(window, cx);
         let timezone = input(saved.timezone.name(), window, cx);
-        let timezone_changes = cx.subscribe(&timezone, Self::input_changed);
+        let calendar = saved.calendar.clone();
+        let calendar_target = input(&calendar.daily_target.to_string(), window, cx);
+        let calendar_break = input(&calendar.swipe_break.to_string(), window, cx);
+        let calendar_holidays = input(&holiday_text(&calendar), window, cx);
+        let input_changes = [&timezone, &calendar_target, &calendar_break, &calendar_holidays]
+            .into_iter().map(|input| cx.subscribe(input, Self::input_changed)).collect();
         let projects: Vec<_> = projects.iter().enumerate()
             .map(|(key, project)| ProjectField::new(Some(project), key, window, cx))
             .collect();
         Self {
             parent, desktop, tab: SettingsTab::General, focus,
-            theme: saved.theme, saved, timezone, next_project_key: projects.len(), projects,
-            feedback: None, _timezone_changes: timezone_changes,
+            theme: saved.theme, saved, timezone, calendar, calendar_target, calendar_break,
+            calendar_holidays, next_project_key: projects.len(), projects,
+            feedback: None, _input_changes: input_changes,
         }
     }
 
@@ -116,6 +130,10 @@ impl SettingsWindow {
     fn dirty(&self, cx: &App) -> bool {
         self.theme != self.saved.theme
             || self.timezone.read(cx).value().trim() != self.saved.timezone.name()
+            || self.calendar != self.saved.calendar
+            || self.calendar_target.read(cx).value().trim() != self.saved.calendar.daily_target.to_string()
+            || self.calendar_break.read(cx).value().trim() != self.saved.calendar.swipe_break.to_string()
+            || self.calendar_holidays.read(cx).value().trim() != holiday_text(&self.saved.calendar)
             || self.projects.iter().any(|project| project.changed_name(cx).is_some())
     }
 
@@ -129,6 +147,13 @@ impl SettingsWindow {
             }
         };
         let theme = self.theme;
+        let calendar = match self.read_calendar(cx) {
+            Ok(calendar) => calendar,
+            Err(error) => {
+                self.tab = SettingsTab::Calendar;
+                return Err(error);
+            }
+        };
         let projects: Vec<_> = self.projects.iter()
             .filter_map(|project| project.changed_name(cx).map(|name| (project.id, name))).collect();
         let desktop = self.desktop.upgrade().context("The Worklog workspace has closed.")?;
@@ -136,7 +161,7 @@ impl SettingsWindow {
             desktop.update(cx, |desktop, cx| {
                 ensure!(projects.is_empty() || !desktop.editor.dirty(cx),
                     "Save or revert the open timesheet entry before changing projects.");
-                let profile = Profile { timezone, theme, ..desktop.profile.clone() };
+                let profile = Profile { timezone, theme, calendar, ..desktop.profile.clone() };
                 let saved_projects = desktop.store.save_settings(&profile, &projects)?;
                 let theme_changed = desktop.profile.theme != profile.theme;
                 desktop.profile = profile.clone();
@@ -151,6 +176,16 @@ impl SettingsWindow {
             })
         }).context("The Worklog workspace has closed.")??;
         self.saved = saved;
+        self.calendar = self.saved.calendar.clone();
+        for (field, text) in [
+            (&self.calendar_target, self.calendar.daily_target.to_string()),
+            (&self.calendar_break, self.calendar.swipe_break.to_string()),
+            (&self.calendar_holidays, holiday_text(&self.calendar)),
+        ] {
+            if field.read(cx).value().as_ref() != text {
+                field.update(cx, |input, cx| input.set_value(text, window, cx));
+            }
+        }
         if !projects.is_empty() {
             self.projects = committed_projects.iter().enumerate()
                 .map(|(key, project)| ProjectField::new(Some(project), key, window, cx))
@@ -200,6 +235,51 @@ impl SettingsWindow {
                 .border_t_1().border_color(cx.theme().border))
     }
 
+    fn read_calendar(&self, cx: &App) -> Result<WorkCalendar> {
+        let mut calendar = self.calendar.clone();
+        calendar.daily_target = self.calendar_target.read(cx).value().trim().parse()
+            .context("Enter the daily target in whole minutes.")?;
+        ensure!((0..=1440).contains(&calendar.daily_target), "Use a daily target from 0 to 1440 minutes.");
+        calendar.swipe_break = self.calendar_break.read(cx).value().trim().parse()
+            .context("Enter the default break in whole minutes.")?;
+        ensure!((0..=180).contains(&calendar.swipe_break), "Use a default break from 0 to 180 minutes.");
+        calendar.holidays = self.calendar_holidays.read(cx).value()
+            .split([',', ' ', '\n']).map(str::trim).filter(|date| !date.is_empty())
+            .map(|date| NaiveDate::parse_from_str(date, "%Y-%m-%d")
+                .with_context(|| format!("Holiday date {date} must use YYYY-MM-DD.")))
+            .collect::<Result<_>>()?;
+        Ok(calendar)
+    }
+
+    fn calendar(&self, cx: &mut Context<Self>) -> Div {
+        let day_choices = |values: [bool; 7], office: bool, cx: &mut Context<Self>| {
+            h_flex().gap_2().flex_wrap().children(DAYS.into_iter().enumerate().map(|(index, day)| {
+                Checkbox::new((if office { "office-day" } else { "workday" }, index))
+                    .label(day).checked(values[index])
+                    .on_click(cx.listener(move |settings, checked: &bool, _, cx| {
+                        let days = if office { &mut settings.calendar.office_days } else { &mut settings.calendar.working_days };
+                        days[index] = *checked;
+                        settings.feedback = None;
+                        cx.notify();
+                    }))
+            }))
+        };
+        settings_panel(cx).child(v_flex().gap_3().p_3()
+            .child(field("Working days", day_choices(self.calendar.working_days, false, cx)))
+            .child(field("Office days", day_choices(self.calendar.office_days, true, cx)))
+            .child(h_flex().gap_3()
+                .child(div().flex_1().min_w_0().child(entry_field("Daily target (min)", &self.calendar_target)))
+                .child(div().flex_1().min_w_0().child(entry_field("Default swipe break (min)", &self.calendar_break))))
+            .child(entry_field("Public holidays (YYYY-MM-DD, comma separated)", &self.calendar_holidays))
+            .child(Checkbox::new("default-swipe-rounding").label("Floor swipe times to ten minutes by default")
+                .checked(self.calendar.round_swipes)
+                .on_click(cx.listener(|settings, checked: &bool, _, cx| {
+                    settings.calendar.round_swipes = *checked;
+                    settings.feedback = None;
+                    cx.notify();
+                }))))
+    }
+
     fn projects(&self, cx: &mut Context<Self>) -> Div {
         settings_panel(cx)
             .child(settings_row("Project name", command_button("add-project").icon(IconName::Plus).label("Add project")
@@ -232,6 +312,7 @@ impl Render for SettingsWindow {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let body = match self.tab {
             SettingsTab::General => self.general(cx),
+            SettingsTab::Calendar => self.calendar(cx),
             SettingsTab::Projects => self.projects(cx),
             SettingsTab::Integrations => settings_panel(cx)
                 .child(settings_row("AI drafts", status_badge("Local Git evidence", cx)))
@@ -266,6 +347,10 @@ impl Render for SettingsWindow {
                     .child(command_button("settings-ok").primary().label("OK")
                         .on_click(cx.listener(|settings, _, window, cx| settings.apply(true, window, cx))))))
     }
+}
+
+fn holiday_text(calendar: &WorkCalendar) -> String {
+    calendar.holidays.iter().map(ToString::to_string).collect::<Vec<_>>().join(", ")
 }
 
 fn settings_panel(cx: &App) -> Div {

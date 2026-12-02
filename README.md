@@ -31,7 +31,13 @@ Use the sidebar button in the upper-left toolbar to switch between labeled navig
 
 For swipe imports, open **Import swipes…** in Timesheet and map the date and time columns. The preview shows the original swipes, estimates, duplicate warnings, and dates skipped because they contain existing times or leave. Eligible rows import only after confirmation.
 
-To report punch sessions, select the reporting date in **Timesheet** and open **Use tracked time…**. Review the current and proposed timing fields, then choose **Use tracked time**. Review project allocations and choose **Save entry**. Worklog counts completed sessions in the reporting timezone and splits overnight sessions across their reporting dates.
+To split a day across projects, open **Project allocations → Add project…** in the day editor. Each project has separate minutes, activity, and Others fields. **Use remaining** assigns the day's unallocated time to that project. Use **Remove** on an allocation and save the day to clear it from that date.
+
+To report punch sessions, select the reporting date in **Timesheet** and open **Use tracked time…**. Review the timing fields and optionally fill empty project fields with tracked minutes and task titles. Choose **Use tracked time**, then **Save entry**. Worklog counts completed sessions in the reporting timezone and splits overnight sessions across their reporting dates.
+
+Use **Punch clock → Edit session…** to correct a completed session. Its correction history shows the previous and updated times. Reapply tracked time to any affected days that were already saved.
+
+Use **Settings → Calendar** to set workdays, office days, public holidays, the daily target, and swipe-import defaults. The current calendar is used when viewing and exporting dates. Use **Record leave…** with a duration in minutes for partial-day leave.
 
 ## Checks and current status
 

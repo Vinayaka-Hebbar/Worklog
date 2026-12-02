@@ -94,16 +94,18 @@ impl View {
 #[derive(Clone, Copy)]
 enum SettingsTab {
     General,
+    Calendar,
     Projects,
     Integrations,
 }
 
 impl SettingsTab {
-    const ALL: [Self; 3] = [Self::General, Self::Projects, Self::Integrations];
+    const ALL: [Self; 4] = [Self::General, Self::Calendar, Self::Projects, Self::Integrations];
 
     fn label(self) -> &'static str {
         match self {
             Self::General => "General",
+            Self::Calendar => "Calendar",
             Self::Projects => "Projects",
             Self::Integrations => "Integrations",
         }

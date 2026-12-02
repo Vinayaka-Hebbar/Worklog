@@ -4,7 +4,7 @@ use anyhow::{Context, Result, ensure};
 use chrono::{Duration, NaiveDate, NaiveTime, Timelike};
 use serde::{Deserialize, Serialize};
 
-use crate::timesheet::Entry;
+use crate::timesheet::{Entry, WorkCalendar};
 
 #[derive(Clone)]
 pub struct Mapping {
@@ -14,6 +14,7 @@ pub struct Mapping {
     pub floor_to_ten: bool,
     pub break_minutes: i32,
     pub estimate_missing_logout: bool,
+    pub calendar: WorkCalendar,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -72,10 +73,10 @@ pub fn read(path: &Path, mapping: &Mapping) -> Result<Vec<SwipeDay>> {
         let mut note = String::new();
         if duplicates { note.push_str("Duplicate swipe. "); }
         let (logout, estimated) = match times.as_slice() {
-            [_] if mapping.estimate_missing_logout => {
-                let (logout, days) = login.overflowing_add_signed(Duration::minutes(i64::from(480 + mapping.break_minutes)));
+            [_] if mapping.estimate_missing_logout && mapping.calendar.is_office_day(date) => {
+                let (logout, days) = login.overflowing_add_signed(Duration::minutes(i64::from(mapping.calendar.daily_target + mapping.break_minutes)));
                 if days == 0 {
-                    note.push_str("Estimated logout using an eight-hour net workday. ");
+                    note.push_str(&format!("Estimated logout using a {}-minute work target. ", mapping.calendar.daily_target));
                     (Some(logout), true)
                 } else {
                     note.push_str("Missing logout. The estimate crosses midnight. ");
