@@ -1,0 +1,23 @@
+{
+  "version": "0.2.0",
+  "configurations": [
+    {
+      "name": "Worklog (Debug)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/debug/Worklog.exe",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Worklog: Build Debug",
+      "externalConsole": false
+    },
+    {
+      "name": "Worklog (Release)",
+      "type": "cppvsdbg",
+      "request": "launch",
+      "program": "${workspaceFolder}/target/release/Worklog.exe",
+      "cwd": "${workspaceFolder}",
+      "preLaunchTask": "Worklog: Build Release",
+      "externalConsole": false
+    }
+  ]
+}

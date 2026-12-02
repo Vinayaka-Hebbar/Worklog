@@ -1,0 +1,27 @@
+{
+  "version": "2.0.0",
+  "tasks": [
+    {
+      "label": "Worklog: Build Debug",
+      "type": "process",
+      "command": "cargo",
+      "args": ["build", "--locked"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": []
+    },
+    {
+      "label": "Worklog: Build Release",
+      "type": "process",
+      "command": "cargo",
+      "args": ["build", "--locked", "--release"],
+      "options": {
+        "cwd": "${workspaceFolder}"
+      },
+      "group": "build",
+      "problemMatcher": []
+    }
+  ]
+}
