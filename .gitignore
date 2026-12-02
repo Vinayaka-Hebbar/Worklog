@@ -1,0 +1,13 @@
+# Rust build output
+/target/
+
+# Local credentials
+.env
+.env.*
+!.env.example
+
+# Local app data, if stored in the repo during development
+/.worklog-data/
+
+# Claude Code personal settings
+/.claude/settings.local.json

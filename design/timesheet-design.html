@@ -1,0 +1,547 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Worklog · Timesheet</title>
+<!-- Icon geometry based on Lucide (ISC), https://lucide.dev/license -->
+<style>
+:root{font:14px "Segoe UI",system-ui,sans-serif;color:#182738;background:#f5f7fa;--muted:#546678;--line:#dbe3eb;--teal:#087e72;--soft:#e7f5f1;--ink:#142438}
+*{box-sizing:border-box}body{margin:0}button,input,textarea,select{font:inherit}button{cursor:pointer}a{color:var(--teal)}:focus-visible{outline:3px solid #168fbd;outline-offset:3px}
+.shell{display:grid;grid-template-columns:216px minmax(0,1fr);min-height:100vh}.side{background:var(--ink);color:white;padding:26px 16px;display:flex;flex-direction:column;gap:28px}.brand{display:flex;gap:11px;align-items:center;font-size:21px;font-weight:750;letter-spacing:-.5px;padding:0 8px}.mark{display:grid;place-items:center;background:#6ce1c5;color:var(--ink);width:35px;height:35px;border-radius:10px;font-size:22px}.nav{display:grid;gap:5px}.nav button{background:none;color:#c7d2df;border:0;text-align:left;border-radius:8px;padding:11px 12px;display:flex;gap:10px;align-items:center}.nav button[aria-current=page]{background:#2a4056;color:white;font-weight:700}.nav button:hover{background:#31475c}.nav i{width:19px;text-align:center;font-style:normal;color:#82d7c6}.sidefoot{margin-top:auto;padding:12px 8px;border-top:1px solid #3a4d60;color:#c7d2df;font-size:12px}
+main{min-width:0}.top{display:flex;align-items:center;justify-content:space-between;padding:14px 26px;border-bottom:1px solid var(--line);background:white}.top strong{font-size:14px}.pill{display:inline-flex;align-items:center;gap:6px;font-size:11px;font-weight:700;border-radius:20px;padding:4px 9px;background:#edf1f5;color:#43576a;white-space:nowrap}.green{background:var(--soft);color:#08675e}.amber{background:#fff0d9;color:#805209}.content{max-width:1600px;margin:auto;padding:27px 26px}.headline,.toolbar,.panelhead,.rowline{display:flex;justify-content:space-between;align-items:center;gap:12px}.headline{margin-bottom:20px;flex-wrap:wrap}h1,h2,h3,p{margin:0}h1{font-size:32px;letter-spacing:-1.1px;line-height:1.2}h2{font-size:17px;letter-spacing:-.25px}h3{font-size:14px}.sub,.muted{color:var(--muted)}.sub{margin-top:5px}.actions{display:flex;gap:8px;flex-wrap:wrap}.btn{background:white;color:var(--ink);border:1px solid var(--line);border-radius:8px;padding:8px 12px;font-weight:650}.btn:hover{background:#eef4f8}.primary{background:var(--teal);color:white;border-color:var(--teal)}.primary:hover{background:#07685e}.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:12px;margin-bottom:18px}.stat,.panel{background:white;border:1px solid var(--line);border-radius:12px}.stat{padding:14px 16px}.stat strong{font-size:25px;letter-spacing:-.6px;display:block;margin-top:4px;font-variant-numeric:tabular-nums}.stat span{font-size:12px;color:var(--muted)}.grid{display:grid;grid-template-columns:minmax(0,1fr) minmax(286px,330px);gap:15px;align-items:start}.toolbar,.panelhead{padding:13px 15px;border-bottom:1px solid var(--line)}.scroll{overflow:auto;max-height:64vh}.sheet{border-collapse:collapse;width:100%;white-space:nowrap;font-variant-numeric:tabular-nums}.sheet th,.sheet td{text-align:left;padding:9px 10px;border-bottom:1px solid #e9eef3}.sheet th{position:sticky;top:0;background:#f6f8fb;color:#465b6e;font-size:11px;text-transform:uppercase;letter-spacing:.45px;z-index:1}.sheet td.num,.sheet th.num{text-align:right}.sheet tr.selected{background:#e8f6f3}.sheet tr.rest{color:#566a7d;background:#f8fafc}.daybutton{border:0;color:#124f65;background:transparent;font-weight:750;text-align:left;padding:3px 0}.body{padding:15px}.stack{display:grid;gap:13px}.fields{display:grid;grid-template-columns:1fr 1fr;gap:10px}.fields label,.field{display:grid;gap:4px;font-size:12px;font-weight:650}.fields input,.field input,.field select,.field textarea{width:100%;min-width:0;border:1px solid #cbd7e2;border-radius:7px;background:white;padding:7px;color:var(--ink)}textarea{resize:vertical}.source{background:#f0f8f7;border:1px solid #cde6e0;padding:11px;border-radius:8px;display:grid;gap:7px}.source p,.body .muted{font-size:12px}.listrow{padding:12px 0;border-bottom:1px solid var(--line);display:flex;align-items:center;justify-content:space-between;gap:12px}.listrow:last-child{border-bottom:0}.done{text-decoration:line-through;color:var(--muted)}.notice{margin-top:12px;color:#12695f;font-size:12px;min-height:17px}.separator{border:0;border-top:1px solid var(--line);width:100%;margin:1px 0}.month{display:flex;align-items:center;gap:7px}dialog{border:1px solid var(--line);border-radius:12px;width:min(92vw,440px);padding:0;color:var(--ink);box-shadow:0 20px 60px #14243844}dialog::backdrop{background:#14243870}dialog .body{padding:18px}.todoform{display:flex;gap:8px}.todoform .field{flex:1}button[disabled]{cursor:default;opacity:.5}.sr{position:absolute;width:1px;height:1px;padding:0;margin:-1px;overflow:hidden;clip:rect(0,0,0,0);white-space:nowrap;border:0}
+@media(max-width:1080px){.shell{grid-template-columns:170px minmax(0,1fr)}.grid{grid-template-columns:minmax(0,1fr)}.scroll{max-height:50vh}}
+@media(max-width:680px){.shell{display:block}.side{padding:10px 12px;gap:8px}.brand{font-size:17px}.mark{width:28px;height:28px}.nav{display:flex;overflow:auto}.nav button{white-space:nowrap;padding:7px 9px}.sidefoot{display:none}.top,.content{padding:12px}.stats{grid-template-columns:1fr 1fr}.toolbar{flex-wrap:wrap}}
+</style>
+<style>
+:root{--ink:#1e2733;--muted:#526071;--line:#d9dee7;--teal:#2351b7;--soft:#e8efff;background:#e8ebf1}
+body{padding:22px;background:linear-gradient(135deg,#e0e5ed,#f0f2f6)}
+.window{max-width:1680px;margin:auto;height:calc(100dvh - 44px);min-height:610px;display:grid;grid-template-rows:34px minmax(0,1fr) 28px;border:1px solid #b9c1ce;border-radius:10px;overflow:hidden;background:#fff;box-shadow:0 18px 56px #24334b26}
+.titlebar,.statusbar{display:flex;align-items:center;gap:12px;padding:0 12px;background:#eef0f4;color:#424e60;font-size:12px}.titlebar{border-bottom:1px solid var(--line)}.titlebar strong{display:flex;align-items:center;gap:7px;color:#273448}.titlebar span:last-child{margin-left:auto}.statusbar{border-top:1px solid var(--line);justify-content:space-between}.statusbar span{display:flex;align-items:center;gap:6px}
+.analytics{display:grid;grid-template-columns:minmax(0,1.35fr) minmax(240px,1fr);gap:12px;margin:0 15px}.analytics .panel{border-radius:6px}.trend{display:grid;grid-template-columns:60px 1fr 72px;gap:8px;align-items:center;margin:9px 0}.trend progress{width:100%;accent-color:#2351b7}.report-table{max-height:42vh;overflow:auto}.provider-form label{min-width:132px}.timer{font-variant-numeric:tabular-nums}.punch-active{border-color:#b64a4a;color:#933535}.panel.module#history-report{margin-top:12px}.entry-controls{align-items:center}
+@media(max-width:850px){.analytics{grid-template-columns:1fr}}
+.analytics.module{margin-top:14px}
+.statusbar{display:flex;justify-content:flex-start}.statusbar .status-timezone{margin-inline-start:auto}
+#history-report{overflow:hidden;border-radius:6px}
+#history-report .stats{border:0}
+#history-report .stat:last-child{border-right:0}
+@media(max-width:600px){
+  #history-report .stat:nth-child(even){border-right:0}
+  #history-report .stat:nth-child(-n+2){border-bottom:1px solid var(--line)}
+}
+.board{display:grid;grid-template-columns:repeat(3,minmax(160px,1fr));gap:10px;overflow:auto;padding:2px 1px 8px}.board-lane{min-height:140px;background:#f1f4f8;border:1px solid var(--line);border-radius:5px;padding:8px}.board-lane>.rowline{margin-bottom:8px}.task-card{background:white;border:1px solid var(--line);border-radius:4px;padding:8px;margin-top:7px;display:grid;gap:7px}.task-card .field{font-size:11px}.task-card .actions{align-items:center}.task-card strong{overflow-wrap:anywhere}.task-form{display:grid;grid-template-columns:minmax(150px,1fr) minmax(100px,150px) auto;align-items:end;gap:8px}
+/* Compact desktop controls. The baseline select keeps native keyboard and menu behavior. */
+:root{--control-border:#b7c1d0;--control-hover:#8b9ab0;--scroll-track:#edf0f5;--scroll-thumb:#a9b4c4;--scroll-hover:#8292a8}
+.window select,.window .grid .field select,.window-dialog select{
+  appearance:none;box-sizing:border-box;display:block;min-height:27px;min-width:0;
+  border:1px solid var(--control-border);border-radius:3px;
+  padding:3px 29px 3px 8px;
+  background:#fbfcfe url("data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 24 24' fill='none' stroke='%2346566b' stroke-width='2' stroke-linecap='round' stroke-linejoin='round'%3E%3Cpath d='m6 9 6 6 6-6'/%3E%3C/svg%3E") no-repeat right 8px top 50% / 13px 13px;
+  color:var(--ink);font-size:12px;font-weight:500;line-height:19px;text-overflow:ellipsis;
+}
+.window select:hover:not(:disabled),.window-dialog select:hover:not(:disabled){border-color:var(--control-hover);background-color:#f2f5fa}
+.window select:focus-visible,.window-dialog select:focus-visible{outline:2px solid #2351b7;outline-offset:1px}
+.window select:disabled{color:#647084;background-color:#edf0f5}
+@supports (appearance:base-select) and selector(::picker(select)){
+  .window select,.window select::picker(select),.window-dialog select,.window-dialog select::picker(select){appearance:base-select}
+  .window select::picker-icon,.window-dialog select::picker-icon{display:none}
+  .window select::picker(select),.window-dialog select::picker(select){margin:2px 0;border:1px solid var(--control-border);border-radius:4px;padding:3px;background:#fff;color:var(--ink);box-shadow:0 5px 14px #14243826}
+  .window select option{min-height:26px;padding:4px 8px;border-radius:2px;font-size:12px;line-height:18px;gap:6px}
+  .window select option:checked{background:#e6eeff;color:#163e96}
+  .window select option:hover,.window select option:focus-visible{background:#dce8ff;outline:none}
+}
+.window :is(.content,.scroll,.report-table,.grid>.panel+.panel){scrollbar-gutter:stable}
+.window :is(.content,.scroll,.report-table,.grid>.panel+.panel)::-webkit-scrollbar{width:11px;height:11px}
+.window :is(.content,.scroll,.report-table,.grid>.panel+.panel)::-webkit-scrollbar-track{background:var(--scroll-track)}
+.window :is(.content,.scroll,.report-table,.grid>.panel+.panel)::-webkit-scrollbar-thumb{background:var(--scroll-thumb);border:2px solid var(--scroll-track);border-radius:3px}
+.window :is(.content,.scroll,.report-table,.grid>.panel+.panel)::-webkit-scrollbar-thumb:hover{background:var(--scroll-hover)}
+.window :is(.content,.scroll,.report-table,.grid>.panel+.panel)::-webkit-scrollbar-corner{background:var(--scroll-track)}
+@supports not selector(::-webkit-scrollbar){
+  .window :is(.content,.scroll,.report-table,.grid>.panel+.panel){scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) var(--scroll-track)}
+}
+@media(forced-colors:active){
+  .window select,.window .grid .field select,.window-dialog select{appearance:auto;background:none;padding-inline-end:8px}
+  .window select::picker(select),.window-dialog select::picker(select){appearance:auto}
+}
+.window-dialog{border-radius:7px}
+.window-dialog .dialog-actions{justify-content:flex-end;padding-top:9px;border-top:1px solid var(--line)}
+.window-dialog [hidden]{display:none}
+/* Shared field metrics for the desktop window and its dialogs. */
+:root{--field-height:30px;--field-radius:3px;--field-surface:#fbfcfe;--field-hover:#f2f5fa}
+:is(.window,.window-dialog) :is(.field,.fields) :is(input:not([type="checkbox"]),select,textarea){
+  width:100%;min-width:0;box-sizing:border-box;min-height:var(--field-height);
+  border:1px solid var(--control-border);border-radius:var(--field-radius);
+  padding:4px 8px;background-color:var(--field-surface);color:var(--ink);
+  font:400 12px/20px "Segoe UI",system-ui,sans-serif;
+}
+:is(.window,.window-dialog) :is(.field,.fields) :is(input:not([type="checkbox"]),select){height:var(--field-height)}
+:is(.window,.window-dialog) :is(.field,.fields) select{padding-inline-end:29px}
+:is(.window,.window-dialog) :is(.field,.fields) :is(input:not([type="checkbox"]),select,textarea):hover:not(:disabled){border-color:var(--control-hover);background-color:var(--field-hover)}
+:is(.window,.window-dialog) :is(.field,.fields) :is(input:not([type="checkbox"]),select,textarea):focus-visible{outline:2px solid #2351b7;outline-offset:1px}
+:is(.window,.window-dialog) :is(.field,.fields) :is(input:not([type="checkbox"]),select,textarea):disabled{color:#647084;background-color:#edf0f5}
+:is(.window,.window-dialog) :is(.field,.fields) textarea{height:auto;min-height:60px}
+.window .toolbar select{height:var(--field-height);padding:4px 29px 4px 8px;font:400 12px/20px "Segoe UI",system-ui,sans-serif}
+@media(forced-colors:active){:is(.window,.window-dialog) :is(.field,.fields) select{padding-inline-end:8px}}
+/* Keep the summary and split panes from forming intersecting rules. */
+.content>.stats{border-bottom:1px solid var(--line)}
+.content>.stats>.stat{position:relative;border:0;padding:11px 15px}
+.content>.stats>.stat+.stat::before{
+  content:"";position:absolute;inset-block:12px;inset-inline-start:0;width:1px;background:var(--line);
+}
+.grid>.panel+.panel{overflow:hidden;scrollbar-gutter:auto;border-left:1px solid var(--line)}
+.grid>.panel+.panel>.panelhead{flex:none;background:#fbfcfe;padding-inline:12px}
+.grid>.panel+.panel>.body{min-height:0;overflow:auto;scrollbar-gutter:stable}
+.grid>.panel+.panel>.body::-webkit-scrollbar{width:11px}
+.grid>.panel+.panel>.body::-webkit-scrollbar-track{background:var(--scroll-track)}
+.grid>.panel+.panel>.body::-webkit-scrollbar-thumb{background:var(--scroll-thumb);border:2px solid var(--scroll-track);border-radius:3px}
+.grid>.panel+.panel>.body::-webkit-scrollbar-thumb:hover{background:var(--scroll-hover)}
+@supports not selector(::-webkit-scrollbar){
+  .grid>.panel+.panel>.body{scrollbar-width:thin;scrollbar-color:var(--scroll-thumb) var(--scroll-track)}
+}
+@media(max-width:850px){
+  .grid>.panel+.panel{border-left:0;border-top:1px solid var(--line)}
+  .grid>.panel+.panel>.body{scrollbar-gutter:auto}
+}
+@media(max-width:600px){
+  .content>.stats>.stat:nth-child(3)::before{display:none}
+  .content>.stats>.stat:nth-child(-n+2){border-bottom:1px solid var(--line)}
+}
+.table-filters{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+.toolbar-select{position:relative;display:block;min-width:108px}
+.window .toolbar .toolbar-select select{width:100%;padding-inline-end:28px;background-image:none}
+.toolbar-select>.ico{position:absolute;inset-inline-end:8px;top:50%;transform:translateY(-50%);width:13px;height:13px;pointer-events:none;color:#46566b}
+.sheet .daybutton{display:flex;min-height:24px;align-items:center}
+@media(forced-colors:active){
+  .window .toolbar .toolbar-select select{appearance:auto;padding-inline-end:8px}
+  .toolbar-select>.ico{display:none}
+}
+.shell{min-height:0;grid-template-columns:188px minmax(0,1fr)}.side{min-height:0;background:#f2f4f8;color:var(--ink);border-right:1px solid var(--line);padding:14px 9px;gap:16px}.brand{font-size:14px;letter-spacing:0;padding:0 6px}.mark{width:27px;height:27px;border-radius:6px;background:#2351b7;color:white}.nav{gap:2px}.nav button{color:#43516a;padding:8px 8px;border-radius:5px}.nav button[aria-current=page]{background:#dce7ff;color:#163e96}.nav button:hover{background:#e3e8f0}.sidefoot{color:var(--muted);border-color:var(--line);padding:9px 6px}.workspaces{padding:0 7px;color:#526071;font-size:11px}.workspaces strong{display:block;text-transform:uppercase;letter-spacing:.6px;margin-bottom:7px}.workspaces div{display:flex;gap:7px;align-items:center;padding:4px 0}
+main{min-height:0;display:grid;grid-template-rows:46px minmax(0,1fr);overflow:hidden}.top{padding:0 14px;background:#fafbfd}.top strong,.btn{display:inline-flex;align-items:center;gap:6px}.top .pill{border-radius:4px}.content{overflow:auto;padding:0;width:100%;height:100%;display:flex;flex-direction:column;max-width:none}.headline{padding:12px 15px;margin:0;background:#fff;border-bottom:1px solid var(--line)}h1{font-size:19px;letter-spacing:-.35px}.headline .sub{font-size:12px;margin-top:2px}.btn{border-radius:5px;padding:5px 9px;min-height:30px;font-size:12px}.primary:hover{background:#18449f}.stats{margin:0;gap:0;border-bottom:1px solid var(--line);background:#fafbfd}.stat{border:0;border-right:1px solid var(--line);border-radius:0;padding:8px 14px;display:flex;gap:6px;flex-direction:column}.stat strong{font-size:17px;margin:0}.stat span{font-size:11px}.grid{flex:1;min-height:0;grid-template-columns:minmax(0,1fr) minmax(290px,330px);gap:0;align-items:stretch}.grid>.panel{border:0;border-radius:0;min-width:0;min-height:0;display:flex;flex-direction:column}.grid>.panel+ .panel{border-left:1px solid var(--line);overflow:auto;background:#fbfcfe}.grid .scroll{flex:1;max-height:none}.toolbar,.panelhead{padding:8px 10px;min-height:43px}.toolbar h2,.panelhead h2{font-size:13px}.toolbar select{font:inherit;font-size:12px;color:var(--ink);border:1px solid var(--line);border-radius:4px;padding:4px 5px;background:white}.sheet th,.sheet td{padding:5px 8px}.sheet th{background:#eef1f6;font-size:10px;letter-spacing:.2px}.sheet tr.selected{background:#e5eeff}.sheet tr.selected td:first-child{box-shadow:inset 3px 0 #2351b7}.sheet tr:not(.rest):hover{background:#edf3ff}.sheet td .pill{border-radius:4px;font-size:10px;padding:2px 5px}.sheet .daybutton{font-size:12px}.grid .body{padding:10px 12px}.grid .stack{gap:9px}.grid .fields input,.grid .field textarea,.grid .field select{padding:5px;border-radius:4px}.panel.module{margin:14px 15px}.content>#app{min-height:0}.ico{width:16px;height:16px;flex:none;vertical-align:middle;display:inline-block}.mark .ico{width:17px;height:17px}.statusbar .ico{width:13px;height:13px}.evidence-meta{font-family:Consolas,monospace;font-size:11px}.source{background:#edf3ff;border-color:#d3e0fc;border-radius:5px}.green{background:#e1f2e8;color:#195a38}
+@media(max-width:1100px){.shell{grid-template-columns:150px minmax(0,1fr)}.grid{grid-template-columns:minmax(0,1fr) minmax(254px,280px)}.sheet td,.sheet th{padding-inline:5px}}
+@media(max-width:850px){body{padding:0}.window{height:100dvh;border-radius:0}.shell{grid-template-columns:126px minmax(0,1fr)}.grid{display:block}.grid .scroll{max-height:44vh}.grid>.panel+ .panel{border-left:0;border-top:1px solid var(--line)}.content{display:block}.nav button{font-size:12px;gap:5px}}
+@media(max-width:600px){.window{height:auto;min-height:100dvh}.shell{display:block}.side{border-right:0;border-bottom:1px solid var(--line);padding:6px}.brand,.workspaces,.sidefoot{display:none}.nav{display:flex;overflow:auto}.grid .scroll{max-height:48vh}.stats{grid-template-columns:1fr 1fr}.top{padding-inline:9px}.statusbar{font-size:10px}}
+</style>
+</head>
+<body>
+<div class="window">
+<header class="titlebar"><strong><span data-icon="clock"></span>Worklog</strong><span>Personal workspace</span></header>
+<div class="shell">
+<aside class="side"><div class="brand"><span class="mark" data-icon="calendar"></span>Workspace</div>
+<nav class="nav" aria-label="Modules">
+<button data-view="Today" aria-current="page"><span data-icon="home"></span>Today</button>
+<button data-view="Timesheet"><span data-icon="calendar"></span>Timesheet</button>
+<button data-view="Repositories"><span data-icon="git"></span>Repositories</button>
+<button data-view="AI drafts"><span data-icon="sparkles"></span>AI drafts</button>
+<button data-view="Punch clock"><span data-icon="clock"></span>Punch clock</button>
+<button data-view="History"><span data-icon="chart"></span>History</button>
+<button data-view="Todos"><span data-icon="list"></span>Todos</button>
+<button data-view="Settings"><span data-icon="settings"></span>Settings</button>
+</nav><div class="workspaces"><strong>Projects</strong><div><span data-icon="folder"></span>Scout</div><div><span data-icon="folder"></span>Launcher</div></div><div class="sidefoot">Vinayaka Hebbar<br><small>Asia/Kolkata · IST</small></div></aside>
+<main><header class="top"><strong id="breadcrumb">Workspace / Today</strong><div class="actions entry-controls"><span class="timer muted" id="elapsed"></span><button class="btn" id="punchButton" data-action="punch"></button><button class="btn" data-action="review"><span data-icon="sparkles"></span>Review draft</button><button class="btn primary" data-action="export"><span data-icon="download"></span>Export</button></div></header>
+<div class="content" id="app"></div></main>
+</div>
+<footer class="statusbar"><span id="syncStatus" role="img" aria-label="Local storage" title="Local storage"><span data-icon="cloud"></span></span><span id="footerInfo"></span><span class="status-timezone" title="Asia/Kolkata">IST</span></footer>
+</div>
+<dialog id="exportDialog" aria-labelledby="export-heading"><div class="panelhead"><h2 id="export-heading">Export month</h2><button type="button" class="btn" id="closeExport" aria-label="Close export dialog">×</button></div>
+<div class="body stack"><p id="exportPreview"></p><div class="actions"><button class="btn primary" id="csvExport">Download CSV</button><button class="btn" id="htmlExport">Download HTML</button></div><p class="muted">XLSX is specified for the native app.</p></div></dialog>
+<dialog class="window-dialog" id="aiProviderDialog" aria-labelledby="ai-provider-heading">
+<div class="panelhead"><h2 id="ai-provider-heading">Add AI provider</h2><button type="button" class="btn" data-close-provider aria-label="Close AI provider dialog"></button></div>
+<form data-provider-kind="AI" class="body stack">
+<label class="field">Profile name<input name="name" required maxlength="60" autofocus></label>
+<label class="field">Endpoint URL<input name="url" type="url" required></label>
+<label class="field">Model<input name="model" required></label>
+<p class="muted">Use an OpenAI-compatible endpoint.</p>
+<p class="muted" data-provider-error role="alert" hidden></p>
+<div class="actions dialog-actions"><button class="btn" type="button" data-close-provider>Cancel</button><button class="btn primary">Add AI provider</button></div>
+</form>
+</dialog>
+<dialog class="window-dialog" id="syncProviderDialog" aria-labelledby="sync-provider-heading">
+<div class="panelhead"><h2 id="sync-provider-heading">Add cloud sync provider</h2><button type="button" class="btn" data-close-provider aria-label="Close cloud sync provider dialog"></button></div>
+<form data-provider-kind="Cloud sync" class="body stack">
+<label class="field">Profile name<input name="name" required maxlength="60" autofocus></label>
+<label class="field">Sync server URL<input name="url" type="url" required></label>
+<p class="muted">Use a server that implements the Worklog sync API.</p>
+<p class="muted" data-provider-error role="alert" hidden></p>
+<div class="actions dialog-actions"><button class="btn" type="button" data-close-provider>Cancel</button><button class="btn primary">Add cloud sync provider</button></div>
+</form>
+</dialog>
+<dialog class="window-dialog" id="leaveDialog" aria-labelledby="leave-heading">
+<div class="panelhead"><h2 id="leave-heading">Record leave</h2><button type="button" class="btn" id="closeLeave" aria-label="Close leave dialog"></button></div>
+<form id="leaveForm" class="body stack">
+<label class="field">Leave type<select name="kind"><option value="S">Sick leave</option><option value="V">Vacation</option><option value="R">Restricted holiday</option></select></label>
+<div class="fields"><label>From<input type="date" name="from" min="2026-10-01" max="2026-10-31" required></label><label>Through<input type="date" name="through" min="2026-10-01" max="2026-10-31" required></label></div>
+<p class="muted">Full days only. Weekends and public holidays are skipped. Leave removes the day’s work target and sets its reported hours to zero. Removing leave restores the previous entry.</p>
+<p class="muted" id="leaveError" role="alert" hidden></p>
+<div class="actions dialog-actions"><button class="btn" type="button" id="cancelLeave">Cancel</button><button class="btn primary">Record leave</button></div>
+</form>
+</dialog>
+<div id="status" class="sr" role="status"></div>
+<script>
+"use strict";
+const $ = id => document.getElementById(id);
+// Lucide SVG paths, rendered inline so this reference opens offline.
+const icons={
+  home:'<path d="m3 10 9-7 9 7v9a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z"/><path d="M9 21v-7h6v7"/>',
+  chart:'<path d="M3 3v18h18M8 16v-3m5 3V9m5 7V5"/>',
+  clock:'<circle cx="12" cy="12" r="10"/><path d="M12 6v6l4 2"/>',
+  calendar:'<path d="M8 2v4m8-4v4M3 10h18"/><rect x="3" y="4" width="18" height="18" rx="2"/>',
+  git:'<circle cx="6" cy="18" r="3"/><circle cx="18" cy="6" r="3"/><path d="M6 3v12m12-6a9 9 0 0 1-9 9"/>',
+  sparkles:'<path d="M9.937 15.5A2 2 0 0 0 8.5 14.063L2 12l6.5-2.063A2 2 0 0 0 9.937 8.5L12 2l2.063 6.5A2 2 0 0 0 15.5 9.937L22 12l-6.5 2.063a2 2 0 0 0-1.437 1.437L12 22zM5 3v4M3 5h4m12 12v4m-2-2h4"/>',
+  list:'<path d="m3 17 2 2 4-4m-6-5 2 2 4-4m2-2h10m-10 6h10m-10 6h10"/>',
+  settings:'<circle cx="12" cy="12" r="3"/><path d="M9.7 2h4.6l.5 3 1.9 1.1 2.8-1.1 2.3 4-2.4 1.9v2.2l2.4 1.9-2.3 4-2.8-1.1-1.9 1.1-.5 3H9.7l-.5-3-1.9-1.1L4.5 19l-2.3-4 2.4-1.9v-2.2L2.2 9l2.3-4 2.8 1.1L9.2 5z"/>',
+  folder:'<path d="M20 20a2 2 0 0 0 2-2V8a2 2 0 0 0-2-2h-7.9a2 2 0 0 1-1.7-.9l-.8-1.2A2 2 0 0 0 7.9 3H4a2 2 0 0 0-2 2v13a2 2 0 0 0 2 2z"/>',
+  download:'<path d="M21 15v4a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2v-4m4-3 5 5 5-5m-5 5V3"/>',
+  cloud:'<path d="M20 16.2a4.5 4.5 0 0 0-2.5-8.2h-1.2A7 7 0 1 0 5 17.7M3 3l18 18"/>',
+  left:'<path d="m15 18-6-6 6-6"/>',right:'<path d="m9 18 6-6-6-6"/>',
+  down:'<path d="m6 9 6 6 6-6"/>',
+  close:'<path d="m18 6-12 12M6 6l12 12"/>'
+};
+function icon(name){return '<svg class="ico" aria-hidden="true" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">'+icons[name]+'</svg>';}
+document.querySelectorAll("[data-icon]").forEach(node=>node.innerHTML=icon(node.dataset.icon));
+$("closeExport").innerHTML=icon("close");
+$("closeLeave").innerHTML=icon("close");
+document.querySelectorAll("[data-close-provider][aria-label]").forEach(button=>button.innerHTML=icon("close"));
+const escape = value => String(value ?? "").replace(/[&<>"']/g, ch => ({"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"})[ch]);
+const hours = minutes => (minutes / 60).toFixed(2);
+const clock = value => { const [h,m]=value.split(":").map(Number); return h*60+m; };
+const work = row => row.in && row.out ? clock(row.out)-clock(row.in)-(clock(row.lunchEnd)-clock(row.lunchStart)) : 0;
+const days = Array.from({length:31}, (_,i) => {
+  const day=i+1, weekday=new Date(2026,9,day).getDay();
+  const holiday=({2:"Public holiday",19:"Restricted holiday",20:"Restricted holiday",21:"Public holiday"})[day];
+  const rest=Boolean(holiday)||weekday===0||weekday===6;
+  return {day, weekday, rest, holiday, in:rest?"":"10:30", out:rest?"":"19:00", lunchStart:rest?"":"13:00", lunchEnd:rest?"":"13:30", target:rest?0:480, allocated:rest?0:480, project:rest?"":([1,6,8,13,15,27,29,30].includes(day)?"Launcher":"Scout"), activity:"", others:""};
+});
+Object.assign(days[7],{in:"10:10",out:"19:20",allocated:520});
+Object.assign(days[11],{in:"10:20",out:"18:50",activity:"Improved signal list and file input UI."});
+Object.assign(days[14],{in:"09:10",out:"17:40",activity:"Fixed release build startup and renamed the executable to rfLauncher."});
+Object.assign(days[21],{in:"11:20",out:"19:50",activity:"Fixed structure node movement when the parent changes."});
+const suggestion={day:12, activity:"Improved signal list and file input UI.", repo:"Scout", author:"vh37104", hash:"f6b9205ed", date:"12 Oct 2026"};
+days[11].activity="";
+let selected=12, view="Today", filter="all", projectFilter="all", draftState="pending", prefs={office:"Tuesday–Thursday",timezone:"Asia/Kolkata",syncProvider:"local",aiProvider:"off"};
+const store={
+  get(key,fallback){try{return JSON.parse(localStorage.getItem("worklog-demo-"+key))??fallback;}catch{return fallback;}},
+  put(key,value){try{localStorage.setItem("worklog-demo-"+key,JSON.stringify(value));}catch{/* File origins can restrict storage. */}}
+};
+let punches=store.get("punches",[]), activePunch=store.get("active",null), providers=store.get("providers",[]).map((p,i)=>({...p,id:p.id||"legacy-"+i}));
+prefs={...prefs,...store.get("preferences",{})};
+const leaveNames={S:"Sick leave",V:"Vacation",R:"Restricted holiday"};
+const workdayEdits=store.get("workdayEdits",{});
+Object.entries(workdayEdits).forEach(([day,values])=>Object.assign(days[Number(day)-1],values));
+let leaveDays=store.get("leaveDays",{});
+function markLeave(day,code){
+  const r=days[day-1];
+  if(!r.leavePrior)r.leavePrior={rest:r.rest,holiday:r.holiday,in:r.in,out:r.out,lunchStart:r.lunchStart,lunchEnd:r.lunchEnd,target:r.target,allocated:r.allocated,project:r.project,activity:r.activity,others:r.others};
+  Object.assign(r,{leaveCode:code,rest:true,holiday:leaveNames[code],in:"",out:"",lunchStart:"",lunchEnd:"",target:0,allocated:0,project:"",activity:"",others:""});
+}
+Object.entries(leaveDays).forEach(([day,code])=>markLeave(Number(day),code));
+let reportMonth="2026-09", punchProject="Scout";
+let focusTaskId=store.get("focusTaskId",null);
+const reportNames={"2026-08":"August 2026","2026-09":"September 2026","2026-10":"October 2026"};
+const archives={
+  "2026-08":{off:[15], scout:"Reviewed graph editor changes.", launcher:"Reviewed workspace loading changes."},
+  "2026-09":{off:[4,14], scout:"Reviewed Process Analysis changes.", launcher:"Reviewed workspace tree changes."}
+};
+const stamp=value=>new Date(value).toLocaleString("en-GB",{timeZone:"Asia/Kolkata",dateStyle:"medium",timeStyle:"short"});
+function todayView(){
+  const recent=punches.slice(-3).reverse().map(p=>'<div class="listrow"><div><strong>'+escape(p.taskTitle||p.project)+'</strong><p class="muted">'+escape(p.project)+' · '+escape(stamp(p.start))+'</p></div><span>'+hours(Math.floor((p.end-p.start)/60000))+' h</span></div>').join("");
+  const pendingTodos=todos.filter(t=>t.state!=="done");
+  const task=focusedTask();
+  return '<div class="analytics module"><section class="panel"><div class="panelhead"><h2>Current work</h2><span class="pill '+(activePunch?"green":"")+'">'+(activePunch?"Clocked in":"Clocked out")+'</span></div><div class="body stack"><h3>'+escape(activePunch?.taskTitle||task?.text||(activePunch?"Project session":"No task selected"))+'</h3>'+punchFields()+'<div class="actions"><button class="btn primary" data-action="punch">'+icon("clock")+(activePunch?"Punch out":"Punch in")+'</button><button class="btn" data-view="Todos">Open board</button></div>'+(activePunch?'<p class="muted">Started '+escape(stamp(activePunch.start))+'</p>':"")+'</div><div class="panelhead"><h2>Recent sessions</h2><button class="btn" data-view="Punch clock">View log</button></div><div class="body">'+(recent||'<p class="muted">No completed sessions yet.</p>')+'</div></section><section class="panel"><div class="panelhead"><h2>Work to review</h2></div><div class="body"><div class="listrow"><div><strong>Timesheet</strong><p class="muted">October 2026 demo · '+hours(total("actual"))+' h recorded</p></div><button class="btn" data-view="Timesheet">Open month</button></div><div class="listrow"><div><strong>AI drafts</strong><p class="muted">'+(draftState==="pending"?"1 suggestion awaiting review":"No pending suggestions")+'</p></div><button class="btn" data-view="AI drafts">View drafts</button></div><div class="listrow"><div><strong>Task board</strong><p class="muted">'+pendingTodos.length+' open</p></div><button class="btn" data-view="Todos">View board</button></div></div></section></div>';
+}
+function reportRows(month){
+  if(month==="2026-10")return days.map(r=>({...r,date:month+"-"+String(r.day).padStart(2,"0")}));
+  const config=archives[month], y=2026, m=Number(month.slice(-2));
+  return Array.from({length:new Date(y,m,0).getDate()},(_,i)=>{
+    const day=i+1, weekday=new Date(y,m-1,day).getDay(), holiday=config.off.includes(day);
+    const rest=holiday||weekday===0||weekday===6, project=rest?"":weekday===2||weekday===4?"Launcher":"Scout";
+    return {date:month+"-"+String(day).padStart(2,"0"),holiday:holiday?"Holiday":"",in:rest?"":"10:30",out:rest?"":"19:00",lunchStart:rest?"":"13:00",lunchEnd:rest?"":"13:30",target:rest?0:480,allocated:rest?0:480,project,activity:project?config[project.toLowerCase()]:"",others:""};
+  });
+}
+function refreshPunch(){
+  const button=$("punchButton");
+  button.innerHTML=icon("clock")+(activePunch?"Punch out":"Punch in");
+  button.classList.toggle("punch-active",Boolean(activePunch));
+  const seconds=activePunch?Math.max(0,Math.floor((Date.now()-activePunch.start)/1000)):0;
+  $("elapsed").textContent=activePunch?[Math.floor(seconds/3600),Math.floor(seconds/60)%60,seconds%60].map(x=>String(x).padStart(2,"0")).join(":"):"";
+}
+function punchView(){
+  const rows=punches.slice().reverse().map(p=>'<tr><td>'+escape(p.taskTitle||"—")+'</td><td>'+escape(p.project)+'</td><td>'+escape(stamp(p.start))+'</td><td>'+escape(stamp(p.end))+'</td><td class="num">'+hours(Math.floor((p.end-p.start)/60000))+'</td></tr>').join("");
+  return '<section class="panel"><div class="panelhead"><h2>Tracking session</h2><span class="pill '+(activePunch?"green":"")+'">'+(activePunch?"Clocked in":"Clocked out")+'</span></div><div class="body stack">'+punchFields()+'<div><button class="btn primary" data-action="punch">'+icon("clock")+(activePunch?"Punch out":"Punch in")+'</button></div><p class="muted">'+(activePunch?"Started "+escape(stamp(activePunch.start)):"Tracked sessions appear below for review before reporting.")+'</p></div></section><section class="panel module"><div class="panelhead"><h2>Punch log · IST</h2></div><div class="report-table"><table class="sheet"><thead><tr><th>Task</th><th>Project</th><th>In</th><th>Out</th><th class="num">Hours</th></tr></thead><tbody>'+(rows||'<tr><td colspan="5">No completed sessions.</td></tr>')+'</tbody></table></div></section>';
+}
+function historyView(){
+  const rows=reportRows(reportMonth), actual=rows.reduce((s,r)=>s+work(r),0), target=rows.reduce((s,r)=>s+r.target,0);
+  const projects=["Scout","Launcher","Common"].map(p=>'<div class="listrow"><strong>'+p+'</strong><span>'+hours(rows.filter(r=>r.project===p).reduce((s,r)=>s+r.allocated,0))+' h</span></div>').join("");
+  const trend=Object.keys(reportNames).map(m=>{const h=reportRows(m).reduce((s,r)=>s+work(r),0);return '<div class="trend"><span>'+reportNames[m].slice(0,3)+'</span><progress value="'+h+'" max="12000" aria-label="'+reportNames[m]+' actual hours"></progress><strong>'+hours(h)+' h</strong></div>';}).join("");
+  return '<section class="panel" id="history-report"><div class="toolbar"><h2>Monthly history</h2><label><span class="sr">Report month</span><select id="reportMonth">'+Object.entries(reportNames).reverse().map(([iso,label])=>'<option value="'+iso+'" '+(iso===reportMonth?"selected":"")+'>'+label+'</option>').join("")+'</select></label></div><div class="stats">'+[["Actual",hours(actual)],["Target",hours(target)],["Actual − target",diff(actual-target)],["Project variance",diff(actual-rows.reduce((s,r)=>s+r.allocated,0))]].map(([k,v])=>'<div class="stat"><span>'+k+'</span><strong>'+v+' h</strong></div>').join("")+'</div></section><div class="analytics"><section class="panel"><div class="panelhead"><h2>Actual hours by month</h2></div><div class="body">'+trend+'</div></section><section class="panel"><div class="panelhead"><h2>Allocated hours by project</h2></div><div class="body">'+projects+'</div></section></div><section class="panel module"><div class="panelhead"><h2>'+reportNames[reportMonth]+' entries</h2></div><div class="report-table"><table class="sheet"><thead><tr><th>Date</th><th>Project</th><th>Activity / holiday</th><th class="num">Actual</th></tr></thead><tbody>'+rows.filter(r=>r.project||r.holiday).map(r=>'<tr><td>'+escape(r.date)+'</td><td>'+escape(r.project)+'</td><td>'+escape(r.activity||r.holiday)+'</td><td class="num">'+hours(work(r))+'</td></tr>').join("")+'</tbody></table></div></section>';
+}
+function providerView(kind){
+  const ai=kind==="AI", key=ai?"aiProvider":"syncProvider";
+  const profiles=providers.filter(p=>p.kind===kind);
+  const builtIns=ai?[["off","AI off"]]:[["local","Local only"],["supabase","Supabase"]];
+  const options=[...builtIns,...profiles.map(p=>[p.id,p.name])].map(([id,label])=>'<option value="'+escape(id)+'" '+(id===prefs[key]?"selected":"")+'>'+escape(label)+'</option>').join("");
+  const list=profiles.map(p=>{
+    const selected=prefs[key]===p.id;
+    return '<div class="listrow"><div><h3>'+escape(p.name)+'</h3><p class="muted">'+escape(p.url)+(ai&&p.model?' · '+escape(p.model):'')+'</p></div><div class="actions">'+(selected?'<span class="pill green">Active</span>':'')+'<button class="btn" data-provider-remove="'+escape(p.id)+'">Remove</button></div></div>';
+  }).join("");
+  const label=ai?"AI provider":"cloud sync provider", id=ai?"aiProviderDialog":"syncProviderDialog";
+  return '<section class="panel module"><div class="panelhead"><h2>'+kind+' providers</h2><button class="btn primary" data-open-provider="'+id+'">Add '+label+'</button></div><div class="body stack"><label class="field">Active '+label+'<select data-provider-select="'+key+'">'+options+'</select></label>'+(list||'<p class="muted">No custom '+label+' profiles saved.</p>')+'</div></section>';
+}
+function providerError(form,message){
+  const error=form.querySelector("[data-provider-error]");
+  error.textContent=message;
+  error.hidden=!message;
+}
+const lanes={todo:"To do",doing:"In progress",done:"Done"};
+let todos=store.get("taskBoard",[
+  {id:"sample-1",text:"Fix structure node insertion when results change",project:"Scout",state:"doing"},
+  {id:"sample-2",text:"Review ViPer runtime status and port in the dropdown",project:"Launcher",state:"todo"},
+  {id:"sample-3",text:"Reconcile October project allocations",project:"Common",state:"todo"},
+  {id:"sample-4",text:"Improve the signal list and file input",project:"Scout",state:"done"}
+]);
+function focusedTask(){return todos.find(t=>t.id===focusTaskId&&t.state!=="done");}
+function startPunch(task,project){
+  if(activePunch)return;
+  if(task){task.state="doing";focusTaskId=task.id;store.put("taskBoard",todos);store.put("focusTaskId",focusTaskId);}
+  activePunch={project:task?.project||project,taskId:task?.id||null,taskTitle:task?.text||"",start:Date.now()};
+  store.put("active",activePunch);
+  announce("Punched in for "+(activePunch.taskTitle||activePunch.project)+".");
+}
+function punchFields(){
+  if(activePunch)return '<p class="muted">'+escape(activePunch.project)+' · '+escape(activePunch.taskTitle||"Project session")+'</p>';
+  const task=focusedTask();
+  return '<div class="fields"><label class="field">Task<select id="focusTask"><option value="">Project session</option>'+todos.filter(t=>t.state!=="done").map(t=>'<option value="'+escape(t.id)+'" '+(t.id===focusTaskId?"selected":"")+'>'+escape(t.text)+'</option>').join("")+'</select></label><label class="field">Project<select id="punchProject" '+(task?"disabled":"")+'>'+["Scout","Launcher","Common"].map(p=>'<option'+(p===(task?.project||punchProject)?" selected":"")+'>'+p+'</option>').join("")+'</select></label></div>';
+}
+function boardView(){
+  return '<section class="panel"><div class="panelhead"><h2>Task board</h2><span class="pill">'+todos.filter(t=>t.state!=="done").length+' open</span></div><div class="body stack"><form id="todoForm" class="task-form"><label class="field">Task<input name="task" required maxlength="120" placeholder="Describe the work"></label><label class="field">Project<select name="project"><option>Scout</option><option>Launcher</option><option>Common</option></select></label><button class="btn primary">Add task</button></form><div class="board">'+Object.entries(lanes).map(([state,label])=>{
+    const cards=todos.filter(t=>t.state===state);
+    return '<section class="board-lane"><div class="rowline"><h3>'+label+'</h3><span class="pill">'+cards.length+'</span></div>'+(cards.map(t=>'<article class="task-card"><div><span class="pill">'+escape(t.project)+'</span></div><strong>'+escape(t.text)+'</strong><label class="field">Status<select data-task-state="'+escape(t.id)+'">'+Object.entries(lanes).map(([id,title])=>'<option value="'+id+'" '+(id===state?"selected":"")+'>'+title+'</option>').join("")+'</select></label>'+(state!=="done"?'<div class="actions"><button class="btn" data-task-start="'+escape(t.id)+'" '+(activePunch?"disabled":"")+'>'+icon("clock")+'Start tracking</button></div>':"")+'</article>').join("")||'<p class="muted">No tasks</p>')+'</section>';
+  }).join("")+'</div></div></section>';
+}
+const announce=text=>{$("status").textContent=text;};
+const row=()=>days[selected-1];
+const diff=n=>n>0?"+"+hours(n):hours(n);
+const total=key=>days.reduce((sum,r)=>sum+(key==="actual"?work(r):r[key]),0);
+const status=r=>r.holiday||(r.rest?"Weekend":work(r)>r.allocated?"Unallocated":work(r)<r.allocated?"Overallocated":r.day===suggestion.day&&draftState==="pending"?"Draft ready":r.activity?"Recorded":"Needs activity");
+const week=["Sun","Mon","Tue","Wed","Thu","Fri","Sat"];
+const octoberDate=day=>"2026-10-"+String(day).padStart(2,"0");
+function monthStatus(){
+  const workdays=days.filter(r=>!r.rest).length;
+  const holidays=days.filter(r=>r.holiday&&!r.leaveCode).length;
+  const leave=Object.keys(leaveDays).length;
+  return workdays+" workdays · "+holidays+" holidays"+(leave?" · "+leave+" leave "+(leave===1?"day":"days"):"");
+}
+function draftCard(){
+  return '<div class="source"><div class="rowline"><h3>Signal list and file input</h3><span class="pill green">'+escape(draftState==="pending"?"Git evidence":draftState)+'</span></div><p>'+escape(suggestion.activity)+'</p><p class="muted">Scout · vh37104 · f6b9205ed · 12 Oct 2026</p>'+(draftState==="pending"?'<div class="actions"><button class="btn primary" data-action="apply">Apply description</button><button class="btn" data-action="dismiss">Dismiss</button></div>':'')+'</div>';
+}
+function input(name,label,type,value,extra=""){return '<label>'+label+'<input name="'+name+'" type="'+type+'" value="'+escape(value)+'" '+extra+'></label>';}
+function inspector(r){
+  return '<section class="panel" aria-label="Selected day"><div class="panelhead"><h2>'+week[r.weekday]+' '+r.day+' October</h2><span class="pill">'+escape(r.project||status(r))+'</span></div><div class="body stack">'+(r.rest?'<p>'+escape(status(r))+' · 0.00 hours</p>'+(r.leaveCode?'<div><button class="btn" data-action="remove-leave">Remove leave</button></div>':""):
+  '<form id="dayForm" class="stack"><div class="fields">'+input("in","Login","time",r.in,"required")+input("out","Logout","time",r.out,"required")+input("lunchStart","Lunch starts","time",r.lunchStart,"required")+input("lunchEnd","Lunch ends","time",r.lunchEnd,"required")+'</div><div class="rowline"><span>Actual <strong>'+hours(work(r))+' h</strong></span><span class="muted">Target '+hours(r.target)+' h</span></div><hr class="separator"><div class="fields"><label class="field">Project<select name="project">'+["Scout","Launcher","Common"].map(p=>'<option'+(p===r.project?" selected":"")+'>'+p+'</option>').join("")+'</select></label>'+input("allocated","Allocated minutes","number",r.allocated,'min="0" max="1440" step="1" required')+'</div><label class="field">Activity description<textarea name="activity" rows="2">'+escape(r.activity)+'</textarea></label><label class="field">Others<textarea name="others" rows="2" placeholder="Meeting notes">'+escape(r.others)+'</textarea></label><div class="actions"><button class="btn primary">Save entry</button><button type="button" class="btn" data-action="match">Match actual</button></div><p class="muted" id="dayError" role="alert"></p></form>'+(r.day===suggestion.day?draftCard():""))+'</div></section>';
+}
+function visibleDays(){
+  return days.filter(r=>{
+    const matchesStatus=filter==="all" || (filter==="workdays"&&!r.rest) || (filter==="leave"&&Boolean(r.leaveCode||r.holiday==="Restricted holiday")) || (filter==="review"&&!r.rest&&(!r.activity||work(r)!==r.allocated));
+    return matchesStatus&&(projectFilter==="all"||r.project===projectFilter);
+  });
+}
+function toolbarFilter(id,label,choices,current){
+  const options=choices.map(([value,name])=>'<option value="'+value+'" '+(current===value?"selected":"")+'>'+name+'</option>').join("");
+  return '<label class="toolbar-select"><span class="sr">'+label+'</span><select id="'+id+'">'+options+'</select>'+icon("down")+'</label>';
+}
+function table(shown){
+  const columns=["Day","Project","Login","Logout","Actual","Target","Project Δ","Review"];
+  const headings=columns.map((name,i)=>'<th scope="col" class="'+(i>=4&&i<=6?"num":"")+'">'+name+'</th>').join("");
+  const records=shown.map(r=>{
+    const label=status(r);
+    return '<tr class="'+(selected===r.day?"selected":r.rest?"rest":"")+'"><td><button class="daybutton" data-day="'+r.day+'" '+(selected===r.day?'aria-current="date"':'')+'>'+week[r.weekday]+' '+String(r.day).padStart(2,"0")+'</button></td><td>'+escape(r.project||"—")+'</td><td>'+(r.in||"—")+'</td><td>'+(r.out||"—")+'</td><td class="num">'+hours(work(r))+'</td><td class="num">'+hours(r.target)+'</td><td class="num">'+diff(work(r)-r.allocated)+'</td><td><span class="pill '+(label==="Draft ready"?"green":label==="Unallocated"?"amber":"")+'">'+escape(label)+'</span></td></tr>';
+  }).join("");
+  return '<div class="scroll"><table class="sheet"><caption class="sr">October timesheet entries</caption><thead><tr>'+headings+'</tr></thead><tbody>'+(records||'<tr><td colspan="8">No entries match this filter.</td></tr>')+'</tbody></table></div>';
+}
+function render(){
+  const sub={Today:new Intl.DateTimeFormat("en-GB",{dateStyle:"full",timeZone:"Asia/Kolkata"}).format(new Date()),Timesheet:"Record your day and reconcile time before export.",Repositories:"Git evidence sources for timesheet drafts.", "AI drafts":"Review proposed descriptions alongside their evidence.","Punch clock":"Track work sessions by project.",History:"Review previous timesheets and compare hours.",Todos:"Track work you can link to a time entry.",Settings:"Work schedule, AI, and cloud sync preferences."};
+  document.querySelectorAll(".nav [data-view]").forEach(b=>b.dataset.view===view?b.setAttribute("aria-current","page"):b.removeAttribute("aria-current"));
+  let part="";
+  if(view==="Today"){
+    part=todayView();
+  } else if(view==="Timesheet"){
+    const stats=[["Actual hours",hours(total("actual"))],["Target hours",hours(total("target"))],["Actual − target",diff(total("actual")-total("target"))],["Unallocated hours",hours(days.reduce((s,r)=>s+Math.abs(work(r)-r.allocated),0))]];
+    const shown=visibleDays();
+    const filters=toolbarFilter("rowFilter","Filter by day status",[["all","All days"],["workdays","Workdays"],["leave","Leave"],["review","Needs review"]],filter)+toolbarFilter("projectFilter","Filter by project",[["all","All projects"],["Scout","Scout"],["Launcher","Launcher"],["Common","Common"]],projectFilter);
+    const details=shown.some(r=>r.day===selected)?inspector(row()):'<section class="panel" aria-label="Day inspector"><div class="panelhead"><h2>Day inspector</h2></div><div class="body"><p class="muted">No matching day to inspect.</p></div></section>';
+    part='<div class="stats">'+stats.map(([label,value])=>'<div class="stat"><span>'+label+'</span><strong>'+value+' h</strong></div>').join("")+'</div><div class="grid"><section class="panel"><div class="toolbar"><div class="month"><h2>October 2026</h2></div><div class="table-filters">'+filters+'<button class="btn" data-action="record-leave">'+icon("calendar")+'Record leave</button></div></div>'+table(shown)+'</section>'+details+'</div>';
+  } else if(view==="Repositories"){
+    part='<section class="panel"><div class="panelhead"><h2>Repository mappings</h2><span class="pill">Demo configuration</span></div><div class="body">'+[["Scout","Scout"],["Scout-reviews","Scout"],["Starter","Launcher"]].map(([name,project])=>'<div class="listrow"><div><h3>'+name+'</h3><p class="muted">Author filter: vh37104</p></div><span class="pill green">'+project+'</span></div>').join("")+'</div></section>';
+  } else if(view==="AI drafts"){
+    part='<section class="panel"><div class="panelhead"><h2>October review</h2><span class="pill">'+(draftState==="pending"?"1 pending":"0 pending")+'</span></div><div class="body stack">'+draftCard()+'</div></section>';
+  } else if(view==="Punch clock"){
+    part=punchView();
+  } else if(view==="History"){
+    part=historyView();
+  } else if(view==="Todos"){
+    part=boardView();
+  } else {
+    part='<section class="panel"><div class="panelhead"><h2>Work schedule</h2></div><form id="settingsForm" class="body stack"><div class="fields">'+input("office","Office days","text",prefs.office,"required")+input("timezone","Timezone","text",prefs.timezone,"required")+'</div><div><button class="btn primary">Save preferences</button></div></form></section>'+providerView("AI")+providerView("Cloud sync");
+  }
+  $("breadcrumb").textContent="Workspace / "+view;
+  const syncLabel=prefs.syncProvider==="local"?"Local storage":"Sync disconnected";
+  $("syncStatus").setAttribute("aria-label",syncLabel);
+  $("syncStatus").title=syncLabel;
+  $("footerInfo").textContent=view==="Timesheet"?monthStatus():"";
+  $("app").innerHTML='<div class="headline"><div><h1>'+view+'</h1><p class="sub">'+sub[view]+'</p></div></div>'+part;
+  if(view!=="Timesheet"&&view!=="Today")$("app").querySelector(".panel")?.classList.add("module");
+  refreshPunch();
+}
+let exportMonth="2026-10";
+document.addEventListener("click",event=>{
+  const b=event.target.closest("button"); if(!b)return;
+  if(b.dataset.view){view=b.dataset.view;render();return;}
+  if(b.dataset.openProvider){
+    const dialog=$(b.dataset.openProvider), form=dialog.querySelector("form");
+    form.reset();providerError(form,"");dialog.showModal();return;
+  }
+  if(b.hasAttribute("data-close-provider")){b.closest("dialog").close();return;}
+  if(b.dataset.taskStart!==undefined){
+    const task=todos.find(t=>t.id===b.dataset.taskStart);
+    if(task&&!activePunch){startPunch(task,task.project);view="Today";render();}
+    return;
+  }
+  if(b.dataset.providerRemove!==undefined){
+    const index=providers.findIndex(p=>p.id===b.dataset.providerRemove);
+    if(index<0)return;
+    const [removed]=providers.splice(index,1);
+    if(prefs.syncProvider===removed.id)prefs.syncProvider="local";
+    if(prefs.aiProvider===removed.id)prefs.aiProvider="off";
+    store.put("providers",providers);store.put("preferences",prefs);render();return;
+  }
+  if(b.dataset.day){const sc=document.querySelector(".scroll").scrollTop;selected=Number(b.dataset.day);render();document.querySelector(".scroll").scrollTop=sc;document.querySelector('[data-day="'+selected+'"]').focus({preventScroll:true});return;}
+  switch(b.dataset.action){
+    case "record-leave":{
+      const form=$("leaveForm");form.reset();form.elements.from.value=octoberDate(selected);form.elements.through.value=octoberDate(selected);
+      $("leaveError").hidden=true;$("leaveDialog").showModal();break;
+    }
+    case "remove-leave":{
+      const r=row();if(!r.leavePrior)break;
+      Object.assign(r,r.leavePrior);delete r.leavePrior;delete r.leaveCode;delete leaveDays[r.day];
+      store.put("leaveDays",leaveDays);filter="all";projectFilter="all";render();
+      document.querySelector("[data-day='"+selected+"']")?.focus();announce("Leave removed. Previous entry restored.");break;
+    }
+    case "punch":
+      if(activePunch){punches.push({...activePunch,end:Date.now()});activePunch=null;store.put("punches",punches);announce("Punched out. Session saved to the punch log.");}
+      else{startPunch(focusedTask(),view==="Timesheet"?(row().project||punchProject):punchProject);}
+      store.put("active",activePunch);render();break;
+    case "review":view="AI drafts";render();break;
+    case "apply":
+      if(draftState!=="pending")break;
+      if(days[11].rest){announce("Remove leave before applying a work description to October 12.");break;}
+      if(days[11].activity.trim()){announce("An existing description needs manual review.");break;}
+      days[11].activity=suggestion.activity;
+      workdayEdits[12]={...workdayEdits[12],activity:suggestion.activity};store.put("workdayEdits",workdayEdits);
+      draftState="Applied";selected=12;view="Timesheet";render();announce("Draft applied to October 12.");break;
+    case "dismiss":draftState="Dismissed";render();announce("Draft dismissed.");break;
+    case "match":{const f=$("dayForm"), v=Object.fromEntries(new FormData(f));const n=work(v);if(n>=0)f.elements.allocated.value=n;break;}
+    case "export":{
+      exportMonth=view==="History"?reportMonth:"2026-10";
+      const rows=reportRows(exportMonth);
+      $("exportPreview").textContent=reportNames[exportMonth]+" · "+hours(rows.reduce((s,r)=>s+work(r),0))+" actual hours · "+hours(rows.reduce((s,r)=>s+r.allocated,0))+" allocated hours";
+      $("exportDialog").showModal();break;
+    }
+  }
+});
+document.addEventListener("change",e=>{
+  const providerKey=e.target.dataset.providerSelect;
+  if(providerKey==="aiProvider"||providerKey==="syncProvider"){
+    prefs[providerKey]=e.target.value;store.put("preferences",prefs);render();
+    document.querySelector('[data-provider-select="'+providerKey+'"]')?.focus();announce("Active provider saved.");
+  }
+  if(e.target.id==="reportMonth"){reportMonth=e.target.value;render();$("reportMonth").focus();}
+  if(e.target.id==="punchProject"){punchProject=e.target.value;}
+  if(e.target.id==="focusTask"){focusTaskId=e.target.value||null;store.put("focusTaskId",focusTaskId);render();$("focusTask").focus();}
+  if(e.target.dataset.taskState!==undefined){
+    const task=todos.find(t=>t.id===e.target.dataset.taskState);
+    if(task){
+      task.state=e.target.value;
+      if(task.state==="done"&&focusTaskId===task.id){focusTaskId=null;store.put("focusTaskId",null);}
+      store.put("taskBoard",todos);render();
+      [...document.querySelectorAll("[data-task-state]")].find(s=>s.dataset.taskState===task.id)?.focus();
+    }
+  }
+  if(e.target.id==="rowFilter"||e.target.id==="projectFilter"){
+    const control=e.target.id;
+    if(control==="rowFilter")filter=e.target.value;
+    else projectFilter=e.target.value;
+    const shown=visibleDays();
+    if(shown.length&&!shown.some(r=>r.day===selected))selected=shown[0].day;
+    render();$(control).focus();
+  }
+});
+document.addEventListener("keydown",e=>{
+  if((e.ctrlKey||e.metaKey)&&!e.altKey&&e.key.toLowerCase()==="s"&&$("dayForm")&&!document.querySelector("dialog[open]")){
+    e.preventDefault();$("dayForm").requestSubmit();return;
+  }
+  const active=e.target.closest("[data-day]");
+  if(!active||!["ArrowUp","ArrowDown"].includes(e.key))return;
+  const buttons=[...document.querySelectorAll("[data-day]")];
+  const next=buttons[buttons.indexOf(active)+(e.key==="ArrowUp"?-1:1)];
+  if(next){e.preventDefault();next.focus();next.scrollIntoView({block:"nearest"});next.click();}
+});
+document.addEventListener("submit",e=>{
+  e.preventDefault(); const values=Object.fromEntries(new FormData(e.target));
+  if(e.target.id==="leaveForm"){
+    const error=$("leaveError"), from=Number(values.from.slice(-2)), through=Number(values.through.slice(-2));
+    const eligible=days.filter(r=>r.day>=from&&r.day<=through&&(!r.rest||r.leaveCode));
+    if(!eligible.length){error.textContent=from>through?"Choose an end date on or after the start date.":"Choose a working day in October.";error.hidden=false;return;}
+    for(const r of eligible){leaveDays[r.day]=values.kind;markLeave(r.day,values.kind);}
+    store.put("leaveDays",leaveDays);selected=eligible[0].day;filter="all";projectFilter="all";
+    $("leaveDialog").close();render();
+    document.querySelector('[data-action="record-leave"]')?.focus();announce("Leave recorded for "+eligible.length+" "+(eligible.length===1?"day":"days")+".");
+  }else if(e.target.id==="dayForm"){
+    const {in:start,out:end,lunchStart,lunchEnd}=values;
+    if(!(start<=lunchStart && lunchStart<=lunchEnd && lunchEnd<=end && start<end)){$("dayError").textContent="Set login, lunch, and logout in chronological order.";return;}
+    const scrollTop=document.querySelector(".scroll").scrollTop;
+    const activeName=document.activeElement?.name;
+    values.allocated=Number(values.allocated);Object.assign(row(),values);
+    workdayEdits[selected]=values;store.put("workdayEdits",workdayEdits);
+    const shown=visibleDays();
+    if(shown.length&&!shown.some(r=>r.day===selected))selected=shown[0].day;
+    render();
+    document.querySelector(".scroll").scrollTop=scrollTop;
+    if(activeName)$("dayForm")?.elements.namedItem(activeName)?.focus({preventScroll:true});
+    announce("Entry saved.");
+  }else if(e.target.id==="todoForm"){const task=values.task.trim();if(task){todos.push({id:crypto.randomUUID(),text:task,project:values.project,state:"todo"});store.put("taskBoard",todos);render();$("todoForm").elements.task.focus();}}
+  else if(e.target.id==="settingsForm"){prefs={...prefs,...values};store.put("preferences",prefs);render();announce("Preferences saved.");}
+  else if(e.target.dataset.providerKind){
+    const form=e.target, dialog=form.closest("dialog"), kind=form.dataset.providerKind;
+    const name=values.name.trim(),model=values.model?.trim()||"";
+    let url;
+    try{url=new URL(values.url);const local=["localhost","127.0.0.1","[::1]"].includes(url.hostname);if(url.username||url.password||url.search||url.hash||(url.protocol!=="https:"&&!(local&&url.protocol==="http:")))throw Error();}
+    catch{providerError(form,"Enter an HTTPS base URL or a local HTTP endpoint without credentials, query parameters, or fragments.");return;}
+    if(!name||(kind==="AI"&&!model)){providerError(form,"Enter a profile name and any required model.");return;}
+    providers.push({id:crypto.randomUUID(),kind,name,url:url.href,model:kind==="AI"?model:""});
+    store.put("providers",providers);dialog.close();render();
+    document.querySelector('[data-open-provider="'+dialog.id+'"]')?.focus();announce("Provider profile added.");
+  }
+});
+function download(payload,mime,extension){
+  const href=URL.createObjectURL(new Blob([payload],{type:mime})), link=document.createElement("a");
+  link.href=href;link.download="worklog-demo-"+exportMonth+"."+extension;link.click();setTimeout(()=>URL.revokeObjectURL(href),1000);
+}
+function exportRows(){
+  return [["Date","Holiday / leave","Login","Lunch start","Lunch end","Logout","Actual","Target","Actual minus target","Actual minus allocated","Project","Allocated","Activity description","Others","Leave code"],...reportRows(exportMonth).map(r=>[r.date,r.holiday||"",r.in,r.lunchStart,r.lunchEnd,r.out,hours(work(r)),hours(r.target),hours(work(r)-r.target),hours(work(r)-r.allocated),r.project,hours(r.allocated),r.activity,r.others,r.leaveCode||(r.holiday==="Public holiday"?"P":r.holiday==="Restricted holiday"?"R":"")])];
+}
+$("closeExport").onclick=()=>$("exportDialog").close();
+$("closeLeave").onclick=$("cancelLeave").onclick=()=>$("leaveDialog").close();
+$("csvExport").onclick=()=>{
+  const quote=(v,c)=>{let s=String(v);if([1,10,12,13].includes(c)&&/^\s*[=+@-]/.test(s))s="'"+s;return '"'+s.replaceAll('"','""')+'"';};
+  download("\ufeff"+exportRows().map(r=>r.map(quote).join(",")).join("\r\n"),"text/csv;charset=utf-8","csv");
+};
+$("htmlExport").onclick=()=>{
+  const [header,...records]=exportRows();
+  const title="Worklog demo · "+reportNames[exportMonth];
+  download('<!doctype html><html lang="en"><meta charset="utf-8"><title>'+escape(title)+'</title><style>body{font:14px system-ui;margin:24px}table{border-collapse:collapse}td,th{border:1px solid #cdd5df;padding:6px;text-align:left}th{background:#e7f5f1}thead{display:table-header-group}tr{break-inside:avoid}</style><h1>'+escape(title)+'</h1><table><thead><tr>'+header.map(x=>'<th scope="col">'+escape(x)+'</th>').join("")+'</tr></thead><tbody>'+records.map(r=>'<tr>'+r.map(x=>'<td>'+escape(x)+'</td>').join("")+'</tr>').join("")+'</tbody></table></html>',"text/html;charset=utf-8","html");
+};
+render();
+setInterval(refreshPunch,1000);
+</script>
+</body>
+</html>
