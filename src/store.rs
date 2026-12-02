@@ -425,7 +425,19 @@ impl Store {
         Ok(())
     }
 
-    pub fn save_todo(&self, todo: &Todo) -> Result<()> { write_todo(&self.0, todo) }
+    pub fn set_todo_status(&mut self, id: i64, status: TaskStatus) -> Result<bool> {
+        let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let data: String = tx.query_row("SELECT data FROM todos WHERE id=?", [id], |row| row.get(0))
+            .context("Could not load the task to move it.")?;
+        let mut task: Todo = serde_json::from_str(&data)?;
+        if task.status == status {
+            return Ok(false);
+        }
+        task.status = status;
+        write_todo(&tx, &task)?;
+        tx.commit()?;
+        Ok(true)
+    }
 
     pub fn punch_in(&mut self, project: usize, task_id: Option<i64>) -> Result<()> {
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -595,6 +607,28 @@ fn add_draft(db: &Connection, draft: &Draft) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn moving_a_tracked_task_back_to_todo_keeps_its_details_and_session() -> Result<()> {
+        let mut store = Store::open(Path::new(":memory:"))?;
+        let project = store.projects()?[0].id;
+        let due = NaiveDate::from_ymd_opt(2026, 12, 15);
+        store.add_todo(Todo {
+            id: 0, title: "Review design".into(), project, due,
+            notes: "Confirm the layout".into(), status: TaskStatus::Todo,
+        })?;
+        let id = store.todos()?[0].id;
+        store.punch_in(project, Some(id))?;
+        assert_eq!(store.todos()?[0].status, TaskStatus::InProgress);
+        assert!(store.set_todo_status(id, TaskStatus::Todo)?);
+        assert!(!store.set_todo_status(id, TaskStatus::Todo)?);
+        let tasks = store.todos()?;
+        let task = &tasks[0];
+        assert_eq!(task.status, TaskStatus::Todo);
+        assert_eq!((task.project, task.due, task.notes.as_str()), (project, due, "Confirm the layout"));
+        assert!(store.punches()?.iter().any(|punch| punch.end.is_none() && punch.task_title.as_deref() == Some("Review design")));
+        Ok(())
+    }
 
     #[test]
     fn legacy_ai_selection_and_named_cloud_profiles_are_independent() -> Result<()> {

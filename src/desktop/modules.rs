@@ -16,6 +16,20 @@ use crate::{
     timesheet::{Leave, hours, month_totals, parse_time, signed_hours, time_text},
 };
 
+#[derive(Clone)]
+struct TaskDrag {
+    id: i64,
+    status: TaskStatus,
+    title: String,
+}
+
+impl Render for TaskDrag {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        card(cx).w(px(220.)).p_2().shadow_md()
+            .child(div().text_sm().font_semibold().truncate().child(self.title.clone()))
+    }
+}
+
 impl Desktop {
     pub(super) fn today(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let active = self.active_punch();
@@ -425,7 +439,12 @@ impl Desktop {
     }
 
     pub(super) fn todos(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        v_flex().flex_1().min_h_0().min_w_0().gap_3().p_4()
+        v_flex().id("todo-board").flex_1().min_h_0().min_w_0().gap_3().p_4()
+            .on_drag_move::<TaskDrag>(|event, window, cx| {
+                if event.event.pressed_button.is_none() {
+                    cx.stop_active_drag(window);
+                }
+            })
             .child(h_flex().flex_shrink_0().justify_end()
                 .child(command_button("add-task").primary().label("Add task…").icon(IconName::Plus)
                     .on_click(cx.listener(|this, _, window, cx| this.add_todo(window, cx)))))
@@ -435,26 +454,43 @@ impl Desktop {
                 .child(self.task_lane("done-lane", "Done", TaskStatus::Done, cx)))
     }
 
-    fn task_lane(&self, id: &'static str, label: &'static str, status: TaskStatus, cx: &mut Context<Self>) -> Div {
+    fn task_lane(&self, id: &'static str, label: &'static str, status: TaskStatus, cx: &mut Context<Self>) -> impl IntoElement {
         let tasks: Vec<_> = self.todos.iter().filter(|task| task.status == status).collect();
         let theme = cx.theme();
-        panel(cx).flex_1().min_w_0().min_h_0().bg(theme.secondary)
+        panel(cx).id(id).flex_1().min_w_0().min_h_0().bg(theme.secondary)
+            .drag_over::<TaskDrag>(move |style, drag, _, cx| {
+                if drag.status == status {
+                    style
+                } else {
+                    style.bg(cx.theme().tokens.drop_target).border_color(cx.theme().primary)
+                }
+            })
+            // Let GPUI finish and repaint even when a task returns to its own lane.
+            // Rejecting through can_drop consumes the drag without requesting a repaint.
+            .on_drop(cx.listener(move |view, drag: &TaskDrag, _, cx| {
+                if drag.status != status {
+                    view.move_task(drag.id, status, cx);
+                }
+            }))
             .child(panel_header(label, cx).flex_shrink_0()
                 .child(status_badge(tasks.len().to_string(), cx)))
-            .child(v_flex().id(id).flex_1().min_h_0().gap_2().p_2().overflow_y_scrollbar()
+            .child(v_flex().id("task-lane-scroll").flex_1().min_h_0().gap_2().p_2().overflow_y_scrollbar()
                 .when(tasks.is_empty(), |body| body.child(muted("No tasks", cx).py_2().text_center()))
                 .children(tasks.into_iter().map(|task| self.task_card(task, cx))))
     }
 
-    fn task_card(&self, task: &Todo, cx: &mut Context<Self>) -> Div {
+    fn task_card(&self, task: &Todo, cx: &mut Context<Self>) -> impl IntoElement + use<> {
         let id = task.id;
         let (next, next_icon, next_label) = match task.status {
             TaskStatus::Todo => (TaskStatus::InProgress, IconName::ChevronRight, "Move to In progress"),
             TaskStatus::InProgress => (TaskStatus::Done, IconName::Check, "Mark done"),
             TaskStatus::Done => (TaskStatus::Todo, IconName::RotateCcw, "Move back to To do"),
         };
-        card(cx).flex_shrink_0().min_w_0().gap_1().p_2()
-            .child(div().text_sm().font_semibold().child(task.title.clone()))
+        card(cx).id(("todo-card", id as usize)).flex_shrink_0().min_w_0().gap_1().p_2()
+            .on_drag(TaskDrag { id, status: task.status, title: task.title.clone() }, |drag, _, _, cx| {
+                cx.new(|_| drag.clone())
+            })
+            .child(div().cursor_grab().text_sm().font_semibold().child(task.title.clone()))
             .child(muted(self.project_name(task.project).to_owned(), cx))
             .when(!task.notes.is_empty(), |card| card.child(muted(task.notes.clone(), cx)))
             .child(h_flex().flex_wrap().gap_x_2().gap_y_1()
@@ -471,14 +507,33 @@ impl Desktop {
                                 view.report(result, "Task session started.", cx);
                             }))
                     ))
-                    .child(toolbar_icon_button(("move-task", id as usize), next_icon, next_label)
-                        .ghost().accessibility_label(format!("{next_label} for {}", task.title))
-                        .on_click(cx.listener(move |view, _, _, cx| {
-                            let result = view.todos.iter().find(|task| task.id == id).cloned().context("Task was removed.")
-                                .and_then(|mut task| { task.status = next; view.store.save_todo(&task) })
-                                .and_then(|()| view.reload(cx));
-                            view.report(result, "Task status updated.", cx);
-                        })))))
+                    .when(task.status == TaskStatus::InProgress, |actions| actions.child(
+                        self.task_move_button(task, TaskStatus::Todo, IconName::ChevronLeft, "Move back to To do", cx)
+                    ))
+                    .child(self.task_move_button(task, next, next_icon, next_label, cx))))
+    }
+
+    fn task_move_button(
+        &self, task: &Todo, status: TaskStatus, icon: IconName, label: &'static str, cx: &mut Context<Self>,
+    ) -> Button {
+        let id = task.id;
+        let button_id = SharedString::from(format!("move-task-{id}-{status:?}"));
+        toolbar_icon_button(button_id, icon, label).ghost()
+            .accessibility_label(format!("{label} for {}", task.title))
+            .on_click(cx.listener(move |view, _, _, cx| view.move_task(id, status, cx)))
+    }
+
+    fn move_task(&mut self, id: i64, status: TaskStatus, cx: &mut Context<Self>) {
+        match self.store.set_todo_status(id, status) {
+            Ok(true) => {
+                let result = self.reload(cx);
+                self.report(result, "Task status updated.", cx);
+            }
+            Ok(false) => {}
+            Err(error) => {
+                self.report(Err(error), "", cx);
+            }
+        }
     }
 
     fn add_todo(&mut self, window: &mut Window, cx: &mut Context<Self>) {
