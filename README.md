@@ -43,8 +43,9 @@ Use **Settings → Calendar** to set workdays, office days, the daily target, an
 ## Fill a month with AI
 
 1. In **Settings → Integrations → Add AI provider…**, save a named profile with an OpenAI-compatible base URL and a model with function-call support. Worklog stores the API key in the operating system credential store. Select the profile under **AI provider**, then turn on **Enable AI**. Turning the switch off keeps your provider selection.
-2. In **Timesheet**, open the month and optionally choose a project filter. Click **Fill month with AI…**, review the summary, and choose **Send request**. Expand **Request details** to inspect the exact request if needed. It includes Git-derived dates, change categories, file counts, and temporary IDs. Source files, patches, paths, raw commit messages, and time records stay on the device.
-3. Review and edit the proposed activity descriptions. Worklog uses completed punches locally to propose eligible project minutes. When a day has no timing yet, approving its minutes can also fill the day’s timing from those punches. Check the proposed fields and click **Apply selected changes**. Existing project minutes and descriptions are preserved.
+2. In **Timesheet**, open the month and optionally choose a project filter. Click **Fill month with AI…**, review the summary, and choose **Send request**. Expand **Request details** to inspect the exact request. It includes Git subject lines, dates, change metadata, temporary IDs, and anonymous observations of tracked files that are currently modified. Worklog can link an observation to the last matching commit for that file as reference. Source files, patches, paths, full commit bodies, and time records stay on the device.
+3. Review and edit the proposals in the separate month review window. Use **Refine with AI** to request changes and continue the conversation. Each send includes your message, prior turns, and the previewed Git evidence. Worklog keeps your manual edits and changes only the description drafts during refinement.
+4. Check the proposed fields and click **Apply selected**. Suggestions based on uncommitted file changes need explicit approval. Worklog uses completed punches locally to propose eligible minutes on dates with matching commits. Existing project minutes and descriptions are preserved.
 
 ## Checks and current status
 

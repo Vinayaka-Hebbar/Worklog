@@ -77,8 +77,85 @@ pub struct HistoryCommit {
     pub project: usize,
     pub date: NaiveDate,
     pub commit: String,
+    pub subject: String,
     pub files_changed: usize,
     pub category: ChangeCategory,
+}
+
+#[derive(Clone)]
+pub struct WorkingFile {
+    pub project: usize,
+    pub date: NaiveDate,
+    pub repository: String,
+    pub path: String,
+    pub reference: Option<RelatedCommit>,
+}
+
+#[derive(Clone)]
+pub struct RelatedCommit {
+    pub hash: String,
+    pub subject: String,
+    pub date: NaiveDate,
+    pub category: ChangeCategory,
+}
+
+pub fn changed_working_files(
+    repositories: &[Repository], month: NaiveDate, timezone: Tz,
+) -> Result<Vec<WorkingFile>> {
+    changed_working_files_with(repositories, month, timezone, git)
+}
+
+pub(crate) fn changed_working_files_with(
+    repositories: &[Repository],
+    month: NaiveDate,
+    timezone: Tz,
+    run_git: impl Fn(&Path, &[&str]) -> Result<Output>,
+) -> Result<Vec<WorkingFile>> {
+    let next = month.checked_add_months(chrono::Months::new(1)).context("Invalid month.")?;
+    let mut files = Vec::new();
+    let mut seen = BTreeSet::new();
+    for repository in repositories {
+        let path = Path::new(&repository.path);
+        let root = run_git(path, &["rev-parse", "--show-toplevel"])?;
+        let root = std::fs::canonicalize(String::from_utf8_lossy(&root.stdout).trim_end_matches(['\r', '\n']))
+            .context("Could not resolve the Git working tree.")?;
+        let status = run_git(path, &["--no-optional-locks", "status", "--porcelain=v1", "-z", "--untracked-files=no", "--no-renames"])?;
+        for row in status.stdout.split(|byte| *byte == 0) {
+            if row.len() < 4 || !row[..2].contains(&b'M') {
+                continue;
+            }
+            let Ok(name) = std::str::from_utf8(&row[3..]) else { continue };
+            let Ok(file) = root.join(name).canonicalize() else { continue };
+            if !file.starts_with(&root) || !seen.insert((repository.project, file.clone())) {
+                continue;
+            }
+            let Ok(modified) = file.metadata().and_then(|metadata| metadata.modified()) else { continue };
+            let date = DateTime::<chrono::Utc>::from(modified).with_timezone(&timezone).date_naive();
+            if !(month..next).contains(&date) {
+                continue;
+            }
+            let literal = format!(":(top,literal){name}");
+            let history = run_git(path, &["log", "-1", "--use-mailmap", "--no-show-signature", "-z",
+                "--format=%H%x00%aI%x00%aN%x00%aE%x00%s", "--", &literal])?;
+            let fields: Vec<_> = history.stdout.strip_suffix(b"\0").unwrap_or(&history.stdout)
+                .split(|byte| *byte == 0).map(String::from_utf8_lossy).collect();
+            let reference = match fields.as_slice() {
+                [hash, timestamp, author, email, subject] if repository.authors.split(',').map(str::trim)
+                    .any(|identity| identity.eq_ignore_ascii_case(author) || identity.eq_ignore_ascii_case(email)) => {
+                    let commit_date = DateTime::parse_from_rfc3339(timestamp)?.with_timezone(&timezone).date_naive();
+                    (commit_date <= date).then(|| RelatedCommit {
+                        hash: hash.to_string(), subject: subject.to_string(),
+                        date: commit_date, category: subject_category(subject),
+                    })
+                }
+                _ => None,
+            };
+            files.push(WorkingFile {
+                project: repository.project, date, repository: repository.name.clone(), path: name.to_owned(), reference,
+            });
+        }
+    }
+    Ok(files)
 }
 
 pub fn month_history(repositories: &[Repository], month: NaiveDate, timezone: Tz) -> Result<Vec<HistoryCommit>> {
@@ -121,6 +198,7 @@ pub(crate) fn month_history_with(
                 project: repository.project,
                 date,
                 commit: commit.into_owned(),
+                subject: subject.to_string(),
                 files_changed: files.stdout.split(|byte| *byte == 0).filter(|path| !path.is_empty()).count(),
                 category: subject_category(&subject),
             });

@@ -48,13 +48,14 @@ const SIDEBAR_RAIL_ICON_SIZE: Pixels = px(18.);
 const STATUS_BAR_HEIGHT: Pixels = px(28.);
 const SIDEBAR_DIVIDER_WIDTH: Pixels = px(1.);
 
-actions!(worklog, [PreviousDay, NextDay, SaveEntry, ToggleSidebar, DismissSettings]);
+actions!(worklog, [PreviousDay, NextDay, SaveEntry, ToggleSidebar, DismissSettings, DismissMonthFill]);
 
 pub fn bind_keys(cx: &mut App) {
     cx.bind_keys([
         KeyBinding::new("up", PreviousDay, Some("WorklogGrid")),
         KeyBinding::new("down", NextDay, Some("WorklogGrid")),
         KeyBinding::new("escape", DismissSettings, Some("WorklogSettings")),
+        KeyBinding::new("escape", DismissMonthFill, Some("WorklogMonthFill")),
         KeyBinding::new(
             if cfg!(target_os = "macos") { "cmd-b" } else { "ctrl-b" },
             ToggleSidebar, Some("Worklog"),
@@ -119,6 +120,7 @@ pub struct Desktop {
     store: Store,
     view: View,
     settings_window: Option<AnyWindowHandle>,
+    month_fill_window: Option<AnyWindowHandle>,
     profile: Profile,
     projects: Vec<Project>,
     month: NaiveDate,
@@ -173,7 +175,7 @@ impl Desktop {
             cx.subscribe(filter, |_, _, _: &SelectEvent<Vec<SharedString>>, cx| cx.notify())
         }).collect();
         let mut view = Self {
-            store, view: View::Today, settings_window: None, profile, month, days: vec![], selected,
+            store, view: View::Today, settings_window: None, month_fill_window: None, profile, month, days: vec![], selected,
             editor: Editor::new(&projects, window, cx),
             projects,
             grid_focus: cx.focus_handle(), grid_scroll: ScrollHandle::new(), inspector_scroll: ScrollHandle::new(),
