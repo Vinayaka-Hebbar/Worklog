@@ -1,0 +1,43 @@
+name: macOS
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: Build (${{ matrix.arch }})
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-15
+            target: aarch64-apple-darwin
+            arch: arm64
+          - runner: macos-15-intel
+            target: x86_64-apple-darwin
+            arch: x86_64
+    env:
+      WORKLOG_TARGET: ${{ matrix.target }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - name: Set up Rust
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup override set stable
+          rustup target add "$WORKLOG_TARGET"
+      - name: Run tests
+        run: cargo test --release --locked --target "$WORKLOG_TARGET" --target-dir target
+      - name: Package Worklog
+        run: bash scripts/package-macos.sh "$WORKLOG_TARGET"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Worklog-macos-${{ matrix.arch }}
+          path: target/macos/${{ matrix.target }}/Worklog-macos-${{ matrix.arch }}.zip
+          if-no-files-found: error

@@ -15,6 +15,36 @@ cargo run
 
 `cargo fetch` downloads the dependencies listed in `Cargo.toml` and updates `Cargo.lock` if needed. Once the dependencies are cached and the lockfile is current, use `cargo run --locked --offline` to run offline.
 
+Run the packaging script from PowerShell to build the Windows x64 release.
+
+```powershell
+.\scripts\package-windows.ps1
+```
+
+Extract `target/windows/Worklog-windows-x64.zip` and open `Worklog.exe`. The ZIP contains an unsigned executable and uses your normal per-user Worklog data directory. If Windows reports a missing Visual C++ runtime DLL, install the [Microsoft Visual C++ x64 Redistributable](https://learn.microsoft.com/en-us/cpp/windows/latest-supported-vc-redist/).
+
+In GitHub Actions, choose the **Windows** workflow and click **Run workflow** to test and package the release. Packaging workflows start only when run manually.
+
+## Run on macOS
+
+Install stable Rust and the Xcode Command Line Tools (`xcode-select --install`). Git must be available to scan repositories.
+
+```sh
+cargo run --locked
+```
+
+To build a Finder-launchable `Worklog.app` and a ZIP for your Mac, run:
+
+```sh
+bash scripts/package-macos.sh
+```
+
+The script prints the output paths under `target/macos/`. To test and package separate Apple Silicon and Intel builds, choose the **macOS** workflow in GitHub Actions and click **Run workflow**. Choose the `arm64` archive for Apple Silicon or `x86_64` for Intel. The bundles are ad hoc signed for development. Distribution outside the development environment requires Developer ID signing and notarization.
+
+Open Settings with **Cmd+,** or quit with **Cmd+Q**. Worklog stores credentials in macOS Keychain.
+
+## First launch
+
 The app opens on **Today**. Choose **Timesheet** to open the current month in your reporting timezone. Worklog stores your records in `worklog.sqlite3` in your per-user application data directory. On first launch, the workspace starts empty.
 
 Open **Settings** at the bottom of the sidebar to open a separate window. In **General**, choose **System**, **Light**, or **Dark**. **System** follows your operating system's appearance. Use **Apply** to save and keep Settings open, **OK** to save and close, or **Cancel** to discard edits since the last Apply.
@@ -60,6 +90,6 @@ cargo check --locked
 cargo test --locked
 ```
 
-The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Integrations support multiple named AI and cloud profiles with independent selections. Custom HTTP sync is available with a compatible server. Supabase transport and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native UI verification and macOS and Linux validation are pending.
+The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Integrations support multiple named AI and cloud profiles with independent selections. Custom HTTP sync is available with a compatible server. Supabase transport and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native macOS UI verification and Linux validation are pending.
 
 The [HTML design reference](design/timesheet-design.html) shows the intended desktop layout and interactions.

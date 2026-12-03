@@ -4,6 +4,7 @@ mod ai_request_preview;
 mod draft_review;
 mod editor;
 mod export_dialog;
+pub(crate) mod macos;
 mod month_fill;
 mod providers;
 mod modules;
