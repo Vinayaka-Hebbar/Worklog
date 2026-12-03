@@ -10,6 +10,7 @@ use crate::{ai::Provider, evidence::{Draft, Repository}, swipes::SwipeDay, times
 use crate::provider_profiles::{Connection as ProviderConnection, ProviderKind, ProviderProfiles};
 
 pub struct Store(Connection);
+mod cloud;
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct Profile {
@@ -105,7 +106,7 @@ impl Store {
         db.0.busy_timeout(Duration::from_secs(2))?;
         db.0.execute_batch("PRAGMA foreign_keys = ON; PRAGMA journal_mode = WAL;")?;
         let version: i32 = db.0.pragma_query_value(None, "user_version", |row| row.get(0))?;
-        ensure!(version <= 6, "This database requires a newer release of Worklog.");
+        ensure!(version <= 7, "This database requires a newer release of Worklog.");
         if version == 0 {
             let tx = db.0.unchecked_transaction()?;
             tx.execute_batch("
@@ -198,6 +199,9 @@ impl Store {
             }
             tx.pragma_update(None, "user_version", 6)?;
             tx.commit()?;
+        }
+        if version < 7 {
+            cloud::migrate(&db.0)?;
         }
         Ok(db)
     }
@@ -456,6 +460,7 @@ impl Store {
         let tx = self.0.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let mut profiles = read_provider_profiles(&tx)?;
         edit(&mut profiles)?;
+        cloud::detach_if_changed(&tx, &profiles)?;
         tx.execute(
             "INSERT INTO settings(key,data) VALUES ('provider_profiles',?)
              ON CONFLICT(key) DO UPDATE SET data=excluded.data",

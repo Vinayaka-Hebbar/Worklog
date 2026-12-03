@@ -91,7 +91,7 @@ impl SettingsWindow {
         let holiday_year = Utc::now().with_timezone(&saved.timezone).year();
         let input_changes = [&timezone, &calendar_target, &calendar_break]
             .into_iter().map(|input| cx.subscribe(input, Self::input_changed)).collect();
-        let providers = cx.new(|cx| super::providers::ProviderSettings::new(desktop.clone(), provider_profiles, window, cx));
+        let providers = cx.new(|cx| super::providers::ProviderSettings::new(parent, desktop.clone(), provider_profiles, window, cx));
         Self {
             parent, desktop, tab: SettingsTab::General, focus,
             theme: saved.theme, saved, timezone, calendar, calendar_target, calendar_break,
@@ -135,6 +135,16 @@ impl SettingsWindow {
         let desktop = self.desktop.upgrade().context("The Worklog workspace has closed.")?;
         let saved = self.parent.update(cx, |_, parent, cx| {
             desktop.update(cx, |desktop, cx| -> Result<Profile> {
+                let reporting_changed = desktop.profile.timezone != self.saved.timezone
+                    || desktop.profile.calendar != self.saved.calendar;
+                let reporting_edited = timezone != self.saved.timezone || calendar != self.saved.calendar;
+                ensure!(!reporting_changed || !reporting_edited,
+                    "Cloud sync updated the reporting settings. Reopen Settings before editing them.");
+                let (timezone, calendar) = if reporting_changed {
+                    (desktop.profile.timezone, desktop.profile.calendar.clone())
+                } else {
+                    (timezone, calendar)
+                };
                 let profile = Profile { timezone, theme, calendar, ..desktop.profile.clone() };
                 desktop.store.save_profile(&profile)?;
                 let theme_changed = desktop.profile.theme != profile.theme;
@@ -156,8 +166,8 @@ impl SettingsWindow {
                 field.update(cx, |input, cx| input.set_value(text, window, cx));
             }
         }
-        if timezone_input.as_ref() != timezone.name() {
-            self.timezone.update(cx, |state, cx| state.set_value(timezone.name(), window, cx));
+        if timezone_input.as_ref() != self.saved.timezone.name() {
+            self.timezone.update(cx, |state, cx| state.set_value(self.saved.timezone.name(), window, cx));
         }
         appearance::refresh_caption(window, cx);
         Ok(())

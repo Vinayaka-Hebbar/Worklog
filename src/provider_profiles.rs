@@ -96,6 +96,22 @@ pub struct NamedProvider {
 }
 
 impl NamedProvider {
+    pub(crate) fn custom_sync_url(&self) -> Option<&str> {
+        match &self.connection {
+            Connection::Cloud { kind: CloudKind::CustomHttp, endpoint } => Some(endpoint),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn custom_sync_token(&self) -> Result<String> {
+        let endpoint = self.custom_sync_url().context("Select a Custom HTTP profile.")?;
+        match Connection::cloud_credential(self.id, CloudKind::CustomHttp, endpoint)?.get_password() {
+            Ok(token) if !token.trim().is_empty() => Ok(token),
+            Ok(_) | Err(keyring::Error::NoEntry) => anyhow::bail!("Add a bearer token to the Custom HTTP profile."),
+            Err(error) => Err(error).context("Could not read the cloud credential."),
+        }
+    }
+
     fn remove_secret(&self) -> Result<()> {
         match &self.connection {
             Connection::Ai(provider) => provider.remove_key(),

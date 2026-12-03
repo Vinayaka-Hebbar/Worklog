@@ -47,6 +47,12 @@ Use **Settings → Calendar** to set workdays, office days, the daily target, an
 3. Review and edit the proposals in the separate month review window. Use **Refine with AI** to request changes and continue the conversation. Each send includes your message, prior turns, and the previewed Git evidence. Worklog keeps your manual edits and changes only the description drafts during refinement.
 4. Check the proposed fields and click **Apply selected**. Suggestions based on uncommitted file changes need explicit approval. Worklog uses completed punches locally to propose eligible minutes on dates with matching commits. Existing project minutes and descriptions are preserved.
 
+## Sync with a Custom HTTP server
+
+In **Settings → Integrations → Cloud sync providers**, add a **Custom HTTP** profile with the server's base URL and bearer token. Remote servers require HTTPS. HTTP is available on loopback for local development. Select the profile and use **Test connection** to check the URL and token, then choose **Connect and sync…** to review what will be shared. Worklog checks for changes while it is open. Use **Sync now** to run a check immediately or **Local only** to pause sync.
+
+The server must implement [Worklog HTTP sync v1](docs/http-sync.md). When both sides changed a record, open **Review conflicts…** and choose which version to keep. Worklog stores provider tokens in the OS credential store.
+
 ## Checks and current status
 
 ```powershell
@@ -54,6 +60,6 @@ cargo check --locked
 cargo test --locked
 ```
 
-The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Integrations can save multiple named AI and cloud profiles with independent selections. Cloud profiles support Supabase and custom HTTP configuration. Sync transport and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native UI verification and macOS and Linux validation are pending.
+The source includes the local workflows above, punch sessions persisted across restarts, a task board, a month history summary, and leave recording. Integrations support multiple named AI and cloud profiles with independent selections. Custom HTTP sync is available with a compatible server. Supabase transport and other items in the [build specification](docs/timesheet-gpui-build-prompt.md) are still in progress. Native UI verification and macOS and Linux validation are pending.
 
 The [HTML design reference](design/timesheet-design.html) shows the intended desktop layout and interactions.

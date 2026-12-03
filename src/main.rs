@@ -1,4 +1,5 @@
 mod ai;
+mod cloud_sync;
 mod desktop;
 mod evidence;
 mod export;

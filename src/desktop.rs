@@ -1,4 +1,5 @@
 mod appearance;
+mod cloud;
 mod ai_request_preview;
 mod draft_review;
 mod editor;
@@ -121,6 +122,7 @@ pub struct Desktop {
     view: View,
     settings_window: Option<AnyWindowHandle>,
     month_fill_window: Option<AnyWindowHandle>,
+    cloud: cloud::CloudSync,
     profile: Profile,
     projects: Vec<Project>,
     month: NaiveDate,
@@ -176,6 +178,7 @@ impl Desktop {
         }).collect();
         let mut view = Self {
             store, view: View::Today, settings_window: None, month_fill_window: None, profile, month, days: vec![], selected,
+            cloud: cloud::CloudSync::default(),
             editor: Editor::new(&projects, window, cx),
             projects,
             grid_focus: cx.focus_handle(), grid_scroll: ScrollHandle::new(), inspector_scroll: ScrollHandle::new(),
@@ -191,6 +194,8 @@ impl Desktop {
         };
         let result = view.reload(cx);
         view.report(result, "", cx);
+        view.refresh_cloud_profile(cx);
+        view.start_cloud_poll(window, cx);
         view.load_editor(window, cx);
         view
     }
@@ -389,7 +394,7 @@ impl Render for Desktop {
                 .child(v_flex().flex_1().min_w_0().h_full().child(content)))
             .child(h_flex().h(STATUS_BAR_HEIGHT).flex_shrink_0().gap_2().px_3().border_t_1().border_color(cx.theme().border)
                 .bg(cx.theme().table_head).text_xs().text_color(cx.theme().muted_foreground)
-                .child(Icon::new(IconName::Cloud).xsmall()).child("Local only")
+                .child(Icon::new(IconName::Cloud).xsmall()).child(self.cloud.label())
                 .child(div().flex_1().min_w_0().truncate()
                     .when(self.failed, |label| label.text_color(cx.theme().danger))
                     .child(self.status.clone()))

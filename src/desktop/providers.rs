@@ -10,15 +10,18 @@ use crate::{
 const KINDS: [ProviderKind; 2] = [ProviderKind::Ai, ProviderKind::Cloud];
 
 pub(super) struct ProviderSettings {
+    parent: AnyWindowHandle,
     desktop: WeakEntity<Desktop>,
     profiles: ProviderProfiles,
     selections: [Choice; 2],
     error: Option<String>,
     _selection_events: [Subscription; 2],
+    _cloud_feedback: Option<Subscription>,
 }
 
 impl ProviderSettings {
     pub(super) fn new(
+        parent: AnyWindowHandle,
         desktop: WeakEntity<Desktop>,
         result: Result<ProviderProfiles>,
         window: &mut Window,
@@ -40,12 +43,17 @@ impl ProviderSettings {
                 },
             )
         });
+        let cloud_feedback = desktop
+            .upgrade()
+            .map(|desktop| cx.observe(&desktop, |_, _, cx| cx.notify()));
         Self {
+            parent,
             desktop,
             profiles,
             selections,
             error,
             _selection_events: selection_events,
+            _cloud_feedback: cloud_feedback,
         }
     }
 
@@ -57,8 +65,10 @@ impl ProviderSettings {
     ) -> Result<()> {
         let profiles = self
             .desktop
-            .update(cx, |desktop, _| {
-                desktop.store.update_provider_profiles(change)
+            .update(cx, |desktop, cx| {
+                let profiles = desktop.store.update_provider_profiles(change)?;
+                desktop.refresh_cloud_profile(cx);
+                Ok::<_, anyhow::Error>(profiles)
             })
             .context("Worklog has closed.")??;
         self.profiles = profiles;
@@ -271,6 +281,7 @@ impl ProviderSettings {
                 "Add cloud provider…",
             ),
         };
+        let cloud_controls = (kind == ProviderKind::Cloud).then(|| self.cloud_controls(cx));
         let theme = cx.theme();
         v_flex()
             .gap_2()
@@ -321,14 +332,7 @@ impl ProviderSettings {
                         kind == ProviderKind::Ai && self.profiles.list(kind).next().is_none(),
                     ),
             ))
-            .when(kind == ProviderKind::Cloud, |section| {
-                section.child(
-                    div()
-                        .text_xs()
-                        .text_color(theme.muted_foreground)
-                        .child("Cloud profiles are saved locally. Sync isn’t available yet."),
-                )
-            })
+            .children(cloud_controls)
             .children(self.profiles.list(kind).map(|profile| {
                 let edit = profile.clone();
                 let remove = profile.clone();
@@ -378,6 +382,111 @@ impl ProviderSettings {
                     )
             }))
     }
+
+    fn cloud_controls(&self, cx: &mut Context<Self>) -> Div {
+        use super::cloud::{Phase, review_conflicts};
+
+        let Some(desktop) = self.desktop.upgrade() else {
+            return div();
+        };
+        let cloud = &desktop.read(cx).cloud;
+        let Some(profile) = self.profiles.active(ProviderKind::Cloud).cloned() else {
+            return div();
+        };
+        let details = cloud.details.clone();
+        let tone = if matches!(cloud.phase, Phase::Failed) {
+            cx.theme().danger
+        } else {
+            cx.theme().muted_foreground
+        };
+        let busy = cloud.busy();
+        let bound = cloud.bound;
+        let review = match &cloud.phase {
+            Phase::Review(plan) => Some(plan.clone()),
+            _ => None,
+        };
+        let mut controls = v_flex()
+            .gap_2()
+            .child(div().text_xs().text_color(tone).child(details));
+        if let Some(endpoint) = profile.custom_sync_url().map(str::to_owned) {
+            let (parent, desktop) = (self.parent, self.desktop.clone());
+            let test_button = review.is_none().then(|| {
+                let (profile, desktop) = (profile.clone(), desktop.clone());
+                command_button("test-cloud-connection")
+                    .label("Test connection")
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        let result = desktop
+                            .update(cx, |desktop, cx| desktop.test_cloud(&profile, cx))
+                            .context("Worklog has closed.")
+                            .and_then(|result| result);
+                        if let Err(error) = result {
+                            window.push_notification(format!("{error:#}"), cx);
+                        }
+                    })
+            });
+            let review_button = review.map(|plan| {
+                let (profile, desktop) = (profile.clone(), desktop.clone());
+                command_button("review-cloud-conflicts")
+                    .primary()
+                    .label("Review conflicts…")
+                    .on_click(move |_, window, cx| {
+                        review_conflicts(
+                            plan.clone(),
+                            profile.clone(),
+                            desktop.clone(),
+                            parent,
+                            window,
+                            cx,
+                        );
+                    })
+            });
+            controls = controls.child(h_flex().gap_2().flex_wrap().children(review_button).children(test_button).child(
+                command_button("sync-cloud-now")
+                    .label(if bound { "Sync now" } else { "Connect and sync…" })
+                    .disabled(busy)
+                    .on_click(move |_, window, cx| {
+                        if bound {
+                            if let Err(error) = start_cloud_sync(parent, &desktop, &profile, cx) {
+                                window.push_notification(format!("{error:#}"), cx);
+                            }
+                            return;
+                        }
+                        let (desktop, profile, endpoint) = (desktop.clone(), profile.clone(), endpoint.clone());
+                        window.open_dialog(cx, move |dialog, _, _| {
+                            let (desktop, profile) = (desktop.clone(), profile.clone());
+                            dialog.title(format!("Sync with {}?", profile.name))
+                                .child(v_flex().gap_2()
+                                    .child(endpoint.clone())
+                                    .child("Share saved timesheet entries, projects, tasks, and the reporting calendar with this workspace. Worklog syncs while it is open. Select Local only to stop syncing."))
+                                .footer(super::modules::confirm_footer("Connect and sync"))
+                                .on_ok(move |_, window, cx| match start_cloud_sync(parent, &desktop, &profile, cx) {
+                                    Ok(()) => true,
+                                    Err(error) => {
+                                        window.push_notification(format!("{error:#}"), cx);
+                                        false
+                                    }
+                                })
+                        });
+                    }),
+            ));
+        }
+        controls
+    }
+}
+
+fn start_cloud_sync(
+    parent: AnyWindowHandle,
+    desktop: &WeakEntity<Desktop>,
+    profile: &NamedProvider,
+    cx: &mut App,
+) -> Result<()> {
+    parent
+        .update(cx, |_, window, cx| {
+            desktop.update(cx, |desktop, cx| desktop.sync_cloud(profile, window, cx))
+        })
+        .context("Worklog has closed.")?
+        .context("Worklog has closed.")?
 }
 
 impl Render for ProviderSettings {
