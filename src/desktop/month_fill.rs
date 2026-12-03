@@ -26,6 +26,7 @@ struct MonthFill {
     desktop: WeakEntity<Desktop>,
     month: NaiveDate,
     profile: Profile,
+    entries: Arc<Vec<(NaiveDate, Entry)>>,
     provider: Provider,
     stage: Stage,
     error: Option<String>,
@@ -122,6 +123,13 @@ impl Desktop {
         }
         let month = self.month;
         let profile = self.profile.clone();
+        let entries = match self.store.month(month) {
+            Ok(entries) => Arc::new(entries),
+            Err(error) => {
+                self.report(Err(error), "", cx);
+                return;
+            }
+        };
         let timezone = profile.timezone;
         let desktop = cx.entity().downgrade();
         let parent = window.window_handle();
@@ -142,11 +150,15 @@ impl Desktop {
         };
         let scanner = cx.background_spawn({
             let provider = provider.clone();
+            let entries = entries.clone();
+            let calendar = profile.calendar.clone();
             async move {
                 MonthRequest::new(
                     &provider,
                     crate::evidence::month_history(&repositories, month, timezone)?,
                     crate::evidence::changed_working_files(&repositories, month, timezone)?,
+                    &calendar,
+                    &entries,
                 )
             }
         });
@@ -166,7 +178,7 @@ impl Desktop {
                             let preview = cx.new(|_| AiRequestPreview::new(
                                 &fill.provider,
                                 request.payload(),
-                                "Send commit subject lines, dates, and change metadata. Commit bodies, file paths, hashes, and source files stay local.",
+                                "Send the selected month’s saved timesheet records, including leave, recorded times and project allocations, along with Git subjects and change metadata. Repository paths, commit bodies and source files stay local.",
                             ));
                             fill.stage = Stage::Preview(Arc::new(request), preview);
                         }
@@ -184,6 +196,7 @@ impl Desktop {
                 desktop,
                 month,
                 profile,
+                entries,
                 provider,
                 stage: Stage::Scanning,
                 error: None,
@@ -202,45 +215,58 @@ impl Desktop {
 }
 
 impl MonthFill {
+    fn validate_request(&self, cx: &mut Context<Self>) -> Result<()> {
+        self.desktop.update(cx, |desktop, _| {
+            ensure!(desktop.store.ai_provider()?.as_ref() == Some(&self.provider),
+                "The active AI provider changed. Reopen month fill to preview a fresh request.");
+            let profile = desktop.store.profile()?;
+            ensure!(profile.timezone == self.profile.timezone && profile.calendar == self.profile.calendar
+                && desktop.store.month(self.month)? == *self.entries,
+                "Saved timesheet records or the reporting calendar changed. Reopen month fill to preview a fresh request.");
+            Ok(())
+        }).context("Worklog has closed.")?
+    }
+
     fn send(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         let Stage::Preview(request, preview) = &self.stage else {
             return;
         };
-        let active = self
-            .desktop
-            .update(cx, |desktop, _| desktop.store.ai_provider())
-            .context("Worklog has closed.")
-            .and_then(|result| result);
-        match active {
-            Ok(Some(provider)) if provider == self.provider => {}
-            Ok(_) => {
-                self.error = Some(
-                    "The active AI provider changed. Reopen month fill to preview the new request."
-                        .into(),
-                );
-                cx.notify();
-                return;
-            }
-            Err(error) => {
-                self.error = Some(format!("{error:#}"));
-                cx.notify();
-                return;
-            }
+        if let Err(error) = self.validate_request(cx) {
+            self.error = Some(format!("{error:#}"));
+            cx.notify();
+            return;
         }
         let request = request.clone();
         let preview = preview.clone();
         self.stage = Stage::Sending;
         self.error = None;
         cx.notify();
-        let work = cx.background_spawn({
+        let lookup = cx.background_spawn({
             let request = request.clone();
-            async move { request.send() }
+            async move { request.request_records_tool() }
         });
         cx.spawn_in(window, async move |fill, cx| {
-            let response = work.await;
+            let ready = lookup.await.and_then(|record_call_id| {
+                fill.update_in(cx, |fill, _, cx| fill.validate_request(cx))
+                    .context("Month fill has closed.")??;
+                Ok(record_call_id)
+            });
+            let response = match ready {
+                Ok(record_call_id) => {
+                    let draft_request = request.clone();
+                    cx.background_executor()
+                        .spawn(async move {
+                            draft_request
+                                .send(&record_call_id)
+                                .map(|reply| (reply, record_call_id))
+                        })
+                        .await
+                }
+                Err(error) => Err(error),
+            };
             let _ = fill.update_in(cx, |fill, window, cx| {
-                let review = response.and_then(|reply| {
-                    let (conversation, suggestions) = MonthConversation::new(reply);
+                let review = response.and_then(|(reply, record_call_id)| {
+                    let (conversation, suggestions) = MonthConversation::new(reply, record_call_id);
                     let input = cx.new(|cx| {
                         TextareaState::new(window, cx)
                             .rows(3)
@@ -283,134 +309,141 @@ impl MonthFill {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<Review> {
-        let (before, timings, reviewed_punches, planned, missing_dates) = self
-            .desktop
-            .update(cx, |desktop, _| -> Result<_> {
-                ensure!(
-                    desktop.profile.timezone == self.profile.timezone
-                        && desktop.profile.calendar == self.profile.calendar,
-                    "The reporting calendar changed. Generate a fresh draft."
-                );
-                let before: BTreeMap<_, _> = desktop.store.month(self.month)?.into_iter().collect();
-                let mut requested = BTreeMap::<_, BTreeSet<_>>::new();
-                for suggestion in suggestions
-                    .iter()
-                    .filter(|suggestion| suggestion.use_tracked_time)
-                {
-                    requested
-                        .entry(suggestion.date)
-                        .or_default()
-                        .insert(suggestion.project);
-                }
-                let mut timings = BTreeMap::new();
-                let mut reviewed_punches = BTreeMap::new();
-                let mut minutes = BTreeMap::new();
-                for (date, projects) in requested {
-                    let Some(entry) = before.get(&date) else {
-                        continue;
-                    };
-                    if self.profile.calendar.is_full_day_leave(date, entry) {
-                        continue;
-                    }
-                    let bounds = reporting_day_bounds(date, self.profile.timezone)?;
-                    let punches = desktop.store.closed_punches_between(bounds.0, bounds.1)?;
-                    let intervals = punches
+        let (before, timings, reviewed_punches, planned, missing_dates) =
+            self.desktop
+                .update(cx, |desktop, _| -> Result<_> {
+                    ensure!(
+                        desktop.profile.timezone == self.profile.timezone
+                            && desktop.profile.calendar == self.profile.calendar,
+                        "The reporting calendar changed. Generate a fresh draft."
+                    );
+                    let current = desktop.store.month(self.month)?;
+                    ensure!(
+                        current == *self.entries,
+                        "Saved timesheet records changed. Generate a fresh draft."
+                    );
+                    let before: BTreeMap<_, _> = current.into_iter().collect();
+                    let mut requested = BTreeMap::<_, BTreeSet<_>>::new();
+                    for suggestion in suggestions
                         .iter()
-                        .filter_map(|punch| punch.end.map(|end| (punch.project, punch.start, end)));
-                    let Some(parts) = tracked_project_minutes(bounds, intervals) else {
-                        continue;
-                    };
-                    let totals = entry.totals(date, &self.profile.calendar);
-                    let empty_timing = entry.login.is_none()
-                        && entry.logout.is_none()
-                        && entry.breaks == 0
-                        && entry.additions == 0;
-                    let timing = if empty_timing {
-                        TrackedTime::for_day(
-                            bounds,
-                            self.profile.timezone,
-                            punches
-                                .iter()
-                                .filter_map(|punch| punch.end.map(|end| (punch.start, end)))
-                                .collect(),
-                        )
-                    } else {
-                        None
-                    };
-                    let mut remaining = timing
-                        .as_ref()
-                        .map_or(totals.actual, |timing| timing.minutes)
-                        - totals.allocated;
-                    for (project, amount) in parts {
-                        if projects.contains(&project)
-                            && desktop.projects.iter().any(|item| item.id == project)
-                            && entry
-                                .allocations
-                                .get(project)
-                                .is_none_or(|allocation| allocation.minutes == 0)
-                            && amount <= remaining
-                        {
-                            minutes.insert((date, project), amount);
-                            remaining -= amount;
+                        .filter(|suggestion| suggestion.use_tracked_time)
+                    {
+                        requested
+                            .entry(suggestion.date)
+                            .or_default()
+                            .insert(suggestion.project);
+                    }
+                    let mut timings = BTreeMap::new();
+                    let mut reviewed_punches = BTreeMap::new();
+                    let mut minutes = BTreeMap::new();
+                    for (date, projects) in requested {
+                        let Some(entry) = before.get(&date) else {
+                            continue;
+                        };
+                        if self.profile.calendar.is_full_day_leave(date, entry) {
+                            continue;
                         }
-                    }
-                    if let Some(timing) = timing {
-                        timings.insert(date, timing);
-                    }
-                    reviewed_punches.insert(date, punches);
-                }
-                let evidence_dates: BTreeSet<_> = suggestions
-                    .iter()
-                    .map(|suggestion| suggestion.date)
-                    .collect();
-                let missing_dates = before
-                    .keys()
-                    .filter(|date| !evidence_dates.contains(date))
-                    .copied()
-                    .collect();
-                let planned: Vec<_> = suggestions
-                    .into_iter()
-                    .filter_map(|suggestion| {
-                        let entry = before.get(&suggestion.date)?;
-                        let project = desktop
-                            .projects
-                            .iter()
-                            .find(|project| project.id == suggestion.project)?;
-                        let note = if self
-                            .profile
-                            .calendar
-                            .is_full_day_leave(suggestion.date, entry)
-                        {
-                            Some("Full-day leave")
-                        } else if entry
-                            .allocations
-                            .get(project.id)
-                            .is_some_and(|allocation| !allocation.activity.trim().is_empty())
-                        {
-                            Some("Existing activity kept")
+                        let bounds = reporting_day_bounds(date, self.profile.timezone)?;
+                        let punches = desktop.store.closed_punches_between(bounds.0, bounds.1)?;
+                        let intervals = punches.iter().filter_map(|punch| {
+                            punch.end.map(|end| (punch.project, punch.start, end))
+                        });
+                        let Some(parts) = tracked_project_minutes(bounds, intervals) else {
+                            continue;
+                        };
+                        let totals = entry.totals(date, &self.profile.calendar);
+                        let empty_timing = entry.login.is_none()
+                            && entry.logout.is_none()
+                            && entry.breaks == 0
+                            && entry.additions == 0;
+                        let timing = if empty_timing {
+                            TrackedTime::for_day(
+                                bounds,
+                                self.profile.timezone,
+                                punches
+                                    .iter()
+                                    .filter_map(|punch| punch.end.map(|end| (punch.start, end)))
+                                    .collect(),
+                            )
                         } else {
                             None
                         };
-                        let description = note
-                            .is_none()
-                            .then(|| suggestion.description.unwrap_or_default());
-                        let minutes = minutes.get(&(suggestion.date, project.id)).copied();
-                        Some((
-                            suggestion.date,
-                            project.id,
-                            project.name.clone(),
-                            description,
-                            minutes,
-                            suggestion.commits,
-                            suggestion.files,
-                            suggestion.confirmed_description,
-                            note,
-                        ))
-                    })
-                    .collect();
-                Ok((before, timings, reviewed_punches, planned, missing_dates))
-            })
-            .context("Worklog has closed.")??;
+                        let mut remaining = timing
+                            .as_ref()
+                            .map_or(totals.actual, |timing| timing.minutes)
+                            - totals.allocated;
+                        for (project, amount) in parts {
+                            if projects.contains(&project)
+                                && desktop.projects.iter().any(|item| item.id == project)
+                                && entry
+                                    .allocations
+                                    .get(project)
+                                    .is_none_or(|allocation| allocation.minutes == 0)
+                                && amount <= remaining
+                            {
+                                minutes.insert((date, project), amount);
+                                remaining -= amount;
+                            }
+                        }
+                        if let Some(timing) = timing {
+                            timings.insert(date, timing);
+                        }
+                        reviewed_punches.insert(date, punches);
+                    }
+                    let evidence_dates: BTreeSet<_> = suggestions
+                        .iter()
+                        .map(|suggestion| suggestion.date)
+                        .collect();
+                    let missing_dates = before
+                        .iter()
+                        .filter_map(|(date, entry)| {
+                            (!evidence_dates.contains(date)
+                                && !self.profile.calendar.is_full_day_leave(*date, entry))
+                            .then_some(*date)
+                        })
+                        .collect();
+                    let planned: Vec<_> = suggestions
+                        .into_iter()
+                        .filter_map(|suggestion| {
+                            let entry = before.get(&suggestion.date)?;
+                            let project = desktop
+                                .projects
+                                .iter()
+                                .find(|project| project.id == suggestion.project)?;
+                            let note =
+                                if self
+                                    .profile
+                                    .calendar
+                                    .is_full_day_leave(suggestion.date, entry)
+                                {
+                                    Some("Full-day leave")
+                                } else if entry.allocations.get(project.id).is_some_and(
+                                    |allocation| !allocation.activity.trim().is_empty(),
+                                ) {
+                                    Some("Existing activity kept")
+                                } else {
+                                    None
+                                };
+                            let description = note
+                                .is_none()
+                                .then(|| suggestion.description.unwrap_or_default());
+                            let minutes = minutes.get(&(suggestion.date, project.id)).copied();
+                            Some((
+                                suggestion.date,
+                                project.id,
+                                project.name.clone(),
+                                description,
+                                minutes,
+                                suggestion.commits,
+                                suggestion.files,
+                                suggestion.confirmed_description,
+                                note,
+                            ))
+                        })
+                        .collect();
+                    Ok((before, timings, reviewed_punches, planned, missing_dates))
+                })
+                .context("Worklog has closed.")??;
 
         let rows = planned
             .into_iter()
@@ -547,29 +580,22 @@ impl MonthFill {
     }
 
     fn refine(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Stage::Review(review) = &self.stage else {
+            return;
+        };
+        let instruction = review.chat.input.read(cx).value().trim().to_owned();
+        if review.chat.pending || instruction.is_empty() {
+            return;
+        }
+        let request_check = self.validate_request(cx);
         let Stage::Review(review) = &mut self.stage else {
             return;
         };
         let chat = &mut review.chat;
-        let instruction = chat.input.read(cx).value().trim().to_owned();
-        if chat.pending || instruction.is_empty() {
+        if let Err(error) = request_check {
+            chat.error = Some(format!("{error:#}"));
+            cx.notify();
             return;
-        }
-        let active = self
-            .desktop
-            .update(cx, |desktop, _| desktop.store.ai_provider());
-        match active {
-            Ok(Ok(Some(provider))) if provider == self.provider => {}
-            Ok(Err(error)) => {
-                chat.error = Some(format!("{error:#}"));
-                cx.notify();
-                return;
-            }
-            _ => {
-                chat.error = Some("The AI provider changed or the workspace closed. Reopen month fill to continue.".into());
-                cx.notify();
-                return;
-            }
         }
         chat.pending = true;
         chat.error = None;
@@ -898,7 +924,7 @@ fn review_chat(chat: &ReviewChat, cx: &mut Context<MonthFill>) -> Div {
                         .aria_label("Month draft refinement message"),
                 )
                 .child(div().text_xs().text_color(muted).child(
-                    "Sends your message, prior replies, and the previewed Git evidence to the AI provider.",
+                    "Sends your message, prior replies, and the previewed timesheet records and Git evidence.",
                 ))
                 .child(h_flex().justify_end().child(
                     command_button("send-month-refinement")
